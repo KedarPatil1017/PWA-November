@@ -1486,8 +1486,25 @@ function _addPassiveScroll(target, fn) {
     target.addEventListener('scroll', fn, { passive: true });
 }
 
+// ── Protect study data from browser auto-cleanup ───────────────────────────────
+// Browsers may silently wipe IndexedDB for sites that are not marked "persistent"
+// (low storage, or unused for a while). Previously this was requested once, late in
+// startup, and the answer was ignored. Now it is requested as early as possible and
+// re-requested on every return to the app and right after every import, until granted.
+let _persistGranted = false;
+async function _ensurePersistentStorage() {
+    try {
+        if (_persistGranted || !navigator.storage || !navigator.storage.persist) return _persistGranted;
+        if (navigator.storage.persisted && await navigator.storage.persisted()) { _persistGranted = true; return true; }
+        _persistGranted = !!(await navigator.storage.persist());
+    } catch (e) {}
+    return _persistGranted;
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensurePersistentStorage(); });
+
 // ── Init ───────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
+    _ensurePersistentStorage(); // first thing: before the database is even opened
     try {
         // Prevent browser context menu / text-selection popups
         // (text fields are exempt so users can select, copy and paste in them)
@@ -1551,7 +1568,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // "Materials" home-screen shortcut (manifest.json → ?tab=materials)
         if (new URLSearchParams(location.search).get('tab') === 'materials') materialsTabHandler();
         // Ask the browser not to evict study data when the device runs low on space
-        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+        _ensurePersistentStorage();
 
         // Restore materials header icon
         try {
@@ -4782,6 +4799,7 @@ async function confirmImportSelected() {
 
 // ── UI refresh helper shared by all import paths ───────────────────────────────
 function _refreshAfterImport(newIds) {
+    _ensurePersistentStorage(); // a big import is exactly when the browser may decide to clean up
     _subjectsCache   = null;
     _invalidateMaterials();
     _invalidateAllSubjectContent();
