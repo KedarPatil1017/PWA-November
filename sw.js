@@ -13,8 +13,11 @@
 //
 // Bump CACHE_VERSION whenever index.html (or anything in APP_SHELL) changes,
 // so returning visitors pick up the update instead of a stale cached copy.
-const CACHE_VERSION = 'v17';
-const SHELL_CACHE = `study-manager-shell-${CACHE_VERSION}`;
+const CACHE_VERSION = 'v18';
+// Every GitHub Pages repository of one account shares this storage, so the name
+// carries this app's own address: copies in other repositories can't clear it.
+const SHELL_PREFIX = `sm-shell:${self.registration.scope}:`;
+const SHELL_CACHE = SHELL_PREFIX + CACHE_VERSION;
 const CDN_CACHE = 'study-manager-cdn-v1'; // pinned libraries: kept across app updates
 
 const APP_SHELL = [
@@ -78,8 +81,8 @@ self.addEventListener('activate', event => {
     const keys = await caches.keys();
     await Promise.all(
       keys
-        // only our own old caches: other apps on this domain share CacheStorage
-        .filter(key => key.startsWith('study-manager-') && key !== SHELL_CACHE && key !== CDN_CACHE)
+        // only this app's own old versions
+        .filter(key => key.startsWith(SHELL_PREFIX) && key !== SHELL_CACHE)
         .map(key => caches.delete(key))
     );
     await self.clients.claim();

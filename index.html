@@ -261,7 +261,8 @@
 
         /* ── SUBJECT DETAIL ── */
         .subject-detail { display:none; }
-        .subject-detail.show { display:block; }
+        .subject-detail.show { display:block; animation:detailSlideIn 0.22s cubic-bezier(0.22,1,0.36,1); }
+        @keyframes detailSlideIn { from { transform:translate3d(0,18px,0); } to { transform:none; } }
         .detail-header { display:none !important; }
         .back-btn { background:none; border:none; color:var(--text-primary); font-size:1.2rem; cursor:pointer; padding:4px; display:flex; align-items:center; justify-content:center; min-width:44px; min-height:44px; }
         .detail-header-title { display:none; }
@@ -2534,12 +2535,12 @@ async function _checkShareInbox() {
 
 async function _openShareImport(found, skipped) {
     const names = _dedupeNames(found.map(f => f.name));
-    _shareFiles = found.map((f, i) => Object.assign(f, { name: names[i], url: f.type === 'image' ? URL.createObjectURL(f.file) : null }));
+    _shareFiles = found.map((f, i) => Object.assign(f, { name: names[i], }));
     _shareSelected = new Set();
     _el('shareImportNote').textContent = skipped ? skipped + ' unsupported file(s) skipped. Only images and PDFs can be imported.' : '';
     _el('shareImportFiles').innerHTML = _shareFiles.map((f, i) => `
         <div class="share-import-file">
-            <div class="subject-selector-item-thumb">${f.url ? `<img alt="" src="${f.url}">` : '<i class="fas fa-file-pdf"></i>'}</div>
+            <div class="subject-selector-item-thumb"><i class="fas ${f.type === 'pdf' ? 'fa-file-pdf' : 'fa-image'}"></i></div>
             <input type="text" class="form-input" id="shareName_${i}" value="${escAttr(f.name)}" aria-label="File name">
         </div>`).join('');
     _el('shareNewRow').classList.remove('open');
@@ -2548,6 +2549,25 @@ async function _openShareImport(found, skipped) {
     _sortByHomeOrder(await _idbGetAll('subjects')).forEach(s => _addShareSubjectRow(s));
     _updateShareButton();
     _el('shareImportModal').classList.add('show');
+    setTimeout(_drawSharePreviews, 260); // after the opening animation
+}
+
+async function _drawSharePreviews() {
+    const files = _shareFiles;
+    const boxes = _el('shareImportFiles').querySelectorAll('.subject-selector-item-thumb');
+    for (let i = 0; i < files.length && files === _shareFiles; i++) {
+        if (files[i].type !== 'image') continue;
+        try {
+            const bitmap = await createImageBitmap(files[i].file, { resizeWidth: 132, resizeQuality: 'medium' });
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 132;
+            const side = Math.min(bitmap.width, bitmap.height);
+            canvas.getContext('2d').drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 132, 132);
+            bitmap.close();
+            canvas.style.cssText = 'width:100%;height:100%';
+            if (boxes[i]) boxes[i].replaceChildren(canvas);
+        } catch (e) {} // unreadable format: the icon stays
+    }
 }
 
 function _addShareSubjectRow(s) {
@@ -2605,11 +2625,11 @@ async function createShareSubject() {
 }
 
 function _closeShareImport() {
-    _closeWithAnim(_el('shareImportModal'), () => {
-        _shareFiles.forEach(f => { if (f.url) URL.revokeObjectURL(f.url); });
+    return new Promise(resolve => _closeWithAnim(_el('shareImportModal'), () => {
         _shareFiles = [];
         _el('shareImportFiles').innerHTML = '';
-    });
+        resolve();
+    }));
 }
 
 async function cancelShareImport() {
@@ -2644,7 +2664,7 @@ async function confirmShareImport() {
         });
         await caches.delete(SHARE_CACHE);
         pdfs.forEach(([newId, data]) => _pdfQueueRender(async () => { try { await _renderAndSaveThumb(data, newId, 44); } catch (ex) {} }));
-        _closeShareImport();
+        await _closeShareImport(); // finish closing before the next screen moves
         _contentChanged();
         if (ids.length === 1) {
             const s = (await _idbGetAll('subjects')).find(x => x.id === ids[0]);
