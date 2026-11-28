@@ -745,6 +745,11 @@
         #shareImportModal.show .subject-selector-sheet { animation:sheetSlideUp 0.5s var(--ios) both; }
         #shareImportModal.hiding .subject-selector-sheet { animation:sheetSlideDown 0.22s cubic-bezier(0.4,0,1,1) both; }
 
+        /* While screens slide: no live blur, and rows off screen are not drawn at all */
+        body.nav-moving * { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }
+        .content-item-wrapper, .material-item { content-visibility:auto; contain-intrinsic-size:auto 66px; }
+        .content-item-wrapper.drag-lift, .drag-active .content-item-wrapper { content-visibility:visible; }
+
         /* Press feedback: shrink quickly, spring back gently */
         .subject-card, .btn, .detail-overlay-btn, .add-material-btn, .filter-chip, .subject-selector-confirm,
         .home-select-sheet-export-btn, .nav-item i { transition:transform 0.35s var(--ios), background-color 0.2s, opacity 0.2s; }
@@ -2440,61 +2445,81 @@ let _homeScrollY = 0;
 // ── Screen transitions ───────────────────────────────────────────────────────
 // kind: 'push' | 'pop' | 'tab-forward' | 'tab-back' | null (no animation)
 // Moves the real screens with transform/opacity, which run off the main thread.
-let _navAnim = null; // the animation in progress: { done, finish }
+let _navAnim = null; // the screen change in progress: { done, finish, changing }
+// Runs work now, or once the slide has finished so it cannot cost frames
+function _afterNav(work) { if (_navAnim) _navAnim.done.then(work); else work(); }
+
 function _navTransition(kind, change) {
+    if (_navAnim && _navAnim.changing) { change(); return; }
     if (_navAnim) _navAnim.finish(); // a new tap always wins
     if (!kind || document.hidden || !document.body.animate ||
         matchMedia('(prefers-reduced-motion: reduce)').matches) { change(); return; }
 
     const home = _el('homeView'), detail = _el('subjectDetailView'), materials = _el('materialsView');
-    const leaving = _isShown('subjectDetailView') ? detail : _isShown('materialsView') ? materials : home;
+    const visible = () => _isShown('subjectDetailView') ? detail : _isShown('materialsView') ? materials : home;
+    const leaving = visible();
     const leftAt = window.scrollY;
-    change();
-    const entering = _isShown('subjectDetailView') ? detail : _isShown('materialsView') ? materials : home;
-    if (entering === leaving) return;
 
+    let resolve, animations = [], enterAt = null;
     const restore = [];
-    const style = (el, css) => {
-        const before = el.getAttribute('style');
-        restore.push(() => before === null ? el.removeAttribute('style') : el.setAttribute('style', before));
-        Object.assign(el.style, css);
-    };
-    // Keeps the screen being left visible, exactly where it was
-    const hold = zIndex => style(leaving, {
-        display: 'block', visibility: 'visible', position: 'fixed', left: '0', width: '100%',
-        top: -leftAt + 'px', minHeight: `calc(100vh + ${leftAt}px)`, background: 'var(--bg-page)', zIndex
-    });
-    const solid = { position: 'relative', background: 'var(--bg-page)', minHeight: '100vh' };
-    const run = (el, frames, duration) => el.animate(frames, { duration, easing: 'cubic-bezier(0.32,0.72,0,1)', fill: 'both' });
-    const aside = { transform: 'translate3d(-28%,0,0)', opacity: 0.5 }, rest = { transform: 'translate3d(0,0,0)', opacity: 1 };
-    const off = { transform: 'translate3d(100%,0,0)' }, on = { transform: 'translate3d(0,0,0)' };
-    let animations;
-    if (kind === 'push') {
-        hold('1');
-        style(entering, Object.assign({ zIndex: '2', boxShadow: '-12px 0 32px rgba(0,0,0,0.6)' }, solid));
-        animations = [run(entering, [off, on], 420), run(leaving, [rest, aside], 420)];
-    } else if (kind === 'pop') {
-        hold('2');
-        animations = [run(leaving, [on, off], 380), run(entering, [aside, rest], 380)];
-    } else {
-        const x = kind === 'tab-forward' ? 40 : -40;
-        animations = [run(entering, [{ transform: `translate3d(${x}px,0,0)`, opacity: 0.2 }, rest], 300)];
-    }
-
-    let resolve;
     const current = {
+        changing: true,
         done: new Promise(r => { resolve = r; }),
         finish() {
             if (_navAnim !== current) return;
             _navAnim = null;
             animations.forEach(a => a.cancel());
             restore.forEach(undo => undo());
+            document.body.classList.remove('nav-moving');
+            if (enterAt !== null) window.scrollTo(0, enterAt); // the fixed boxes had no page height
             resolve();
         }
     };
     _navAnim = current;
-    animations[0].onfinish = () => current.finish();
-    setTimeout(() => current.finish(), 600); // in case the finish event never arrives
+    change();
+    current.changing = false;
+    const entering = visible();
+    if (entering === leaving) { current.finish(); return; }
+
+    // Both screens become boxes exactly one screen tall, each showing the part the
+    // user would see. The GPU then only has to move two screen-sized pictures,
+    // however long the lists are.
+    enterAt = window.scrollY;
+    const box = (el, scrolledTo, zIndex) => {
+        const before = el.getAttribute('style');
+        restore.push(() => before === null ? el.removeAttribute('style') : el.setAttribute('style', before));
+        Object.assign(el.style, {
+            display: 'block', visibility: 'visible', position: 'fixed', top: '0', left: '0', width: '100%',
+            height: '100vh', overflow: 'hidden', background: 'var(--bg-page)', zIndex, willChange: 'transform, opacity'
+        });
+        el.scrollTop = scrolledTo;
+        restore.push(() => { el.scrollTop = 0; });
+    };
+    document.body.classList.add('nav-moving');
+    const push = kind === 'push', pop = kind === 'pop';
+    box(entering, enterAt, push ? '2' : '1');
+    box(leaving, leftAt, push ? '1' : '2');
+
+    const aside = { transform: 'translate3d(-25%,0,0)', opacity: 0.6 }, rest = { transform: 'translate3d(0,0,0)', opacity: 1 };
+    const off = { transform: 'translate3d(100%,0,0)', opacity: 1 };
+    const run = (el, from, to, duration) =>
+        el.animate([from, to], { duration, easing: 'cubic-bezier(0.22,0.85,0.25,1)', fill: 'both' });
+    if (push) animations = [run(entering, off, rest, 320), run(leaving, rest, aside, 320)];
+    else if (pop) animations = [run(leaving, rest, off, 280), run(entering, aside, rest, 280)];
+    else {
+        const x = kind === 'tab-forward' ? 30 : -30;
+        leaving.style.visibility = 'hidden';
+        animations = [run(entering, { transform: `translate3d(${x}px,0,0)`, opacity: 0.35 }, rest, 200)];
+    }
+    // Hold the first picture until the browser has drawn the new screen, so the
+    // expensive first frame is not taken out of the animation
+    animations.forEach(a => a.pause());
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (_navAnim !== current) return;
+        animations.forEach(a => a.play());
+        animations[0].onfinish = () => current.finish();
+        setTimeout(() => current.finish(), 700); // in case the finish event never arrives
+    }));
 }
 const _isShown = id => _el(id).classList.contains('show');
 function openSubject(id, title) { _navTransition('push', () => _openSubjectNow(id, title)); }
@@ -2516,7 +2541,7 @@ function _openSubjectNow(id, title) {
     // Clear home search state instantly so it's clean when returning
     if (bar) { bar.value = ''; bar.blur(); }
     if (btn) btn.classList.remove('visible');
-    if (_subjectsCache !== null) displaySubjects(_subjectsCache, '');
+    if (_subjectsCache !== null && _lastSearchQuery) _afterNav(() => displaySubjects(_subjectsCache, ''));
 
     currentSubjectId = id;
     const list = _el('contentItems');
@@ -2560,7 +2585,8 @@ function _fillSubjectHeader(s, title) {
     heroWrap.style.background = copy ? `#111 url("${copy.out}") center / cover no-repeat` : '';
     if (!s.image || heroImg.getAttribute('src') !== s.image) {
         heroImg.removeAttribute('src'); // never show the previous subject's cover
-        if (s.image) heroImg.src = s.image;
+        // the full-size cover is decoded after the slide; the small copy shows meanwhile
+        if (s.image) { if (copy) _afterNav(() => { if (currentSubjectId === s.id) heroImg.src = s.image; }); else heroImg.src = s.image; }
     }
     heroWrap.classList.toggle('has-image', !!s.image);
     heroWrap.classList.toggle('no-image', !s.image);
@@ -2616,7 +2642,13 @@ function loadContent() {
     _clearDynamicCache();
     // Serve from cache if available — no IDB round-trip, no DOM rebuild
     if (_contentCacheMap[currentSubjectId]) {
-        displayContent(_contentCacheMap[currentSubjectId]);
+        const items = _contentCacheMap[currentSubjectId];
+        const list = _el('contentItems');
+        const sig = items.map(i => `${i.id}|${i.name}|${i.order}|${(i.content || '').length}`).join();
+        const unchanged = list.dataset.subject === String(currentSubjectId) && list.dataset.sig === sig &&
+            list.querySelectorAll('.content-item-wrapper').length === items.length;
+        list.dataset.sig = sig;
+        if (!unchanged) displayContent(items);
         return;
     }
     const sid  = currentSubjectId;
@@ -4559,7 +4591,8 @@ function _resetHomeSearch() {
     const bar = _el('searchBar'), btn = _el('searchClearBtn');
     if (bar) { bar.value = ''; bar.blur(); }
     if (btn) btn.classList.remove('visible');
-    if (_subjectsCache !== null) displaySubjects(_subjectsCache, '');
+    const redraw = () => { if (_subjectsCache !== null) displaySubjects(_subjectsCache, ''); };
+    if (_el('subjectDetailView').classList.contains('show')) _afterNav(redraw); else redraw();
 }
 
 function _resetMaterialsSearch() {
@@ -4584,7 +4617,7 @@ function _homeNavHandlerNow() {
     if (detailView) detailView.classList.remove('show');
     currentSubjectId = null;
     showView('home');
-    loadSubjects();
+    _afterNav(loadSubjects);
 }
 
 // ── Search clear ─────────────────────────────────────────────────────────────
@@ -4622,7 +4655,7 @@ function _materialsTabHandlerNow() {
     }
     // First visit or stale data: clear search state then do a full load
     _resetMaterialsSearch();
-    loadMaterials();
+    _afterNav(loadMaterials);
 }
 function clearMaterialsSearch() {
     const bar = _el('materialsSearch'), btn = _el('materialsSearchClearBtn');
