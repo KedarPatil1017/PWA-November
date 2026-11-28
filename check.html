@@ -21,6 +21,7 @@
       for await (const n of dir.keys()) { if (n.startsWith('subjects-')) s++; if (n.startsWith('content-')) f++; }
       add('Safety copy: ' + s + ' subjects, ' + f + ' files');
     } catch (e) { add('Safety copy: none'); }
+    add('Notifications: ' + (window.Notification ? Notification.permission : 'unsupported'));
     const dbs = await indexedDB.databases();
     add('Databases: ' + (dbs.map(d => d.name + ' (v' + d.version + ')').join(', ') || 'none'));
     for (const info of dbs) {

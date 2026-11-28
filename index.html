@@ -776,6 +776,7 @@
     <div class="drawer-menu">
         <button class="drawer-menu-item active" onclick="closeDrawer();homeNavHandler();" data-testid="drawer-home"><i class="fas fa-home"></i> Home</button>
         <button class="drawer-menu-item" onclick="closeDrawer();materialsTabHandler();" data-testid="drawer-materials"><i class="fas fa-folder"></i> Materials</button>
+        <button class="drawer-menu-item" onclick="openDataProtection()" data-testid="drawer-protect"><i class="fas fa-shield-alt"></i> Data Protection <span id="drawerProtectState" style="margin-left:auto;opacity:0.6;font-size:0.8rem;"></span></button>
 
         <!-- Import (direct, no accordion) -->
         <button class="drawer-menu-item" id="importDirectBtn" onclick="_triggerImportFilePicker()" data-testid="drawer-import">
@@ -1686,7 +1687,49 @@ async function _ensurePersistentStorage() {
     } catch (e) {}
     return _persistGranted;
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensurePersistentStorage(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensurePersistentStorage().then(_showProtectionState); });
+
+// Chrome never asks the user: it grants or silently refuses protection, judging by
+// how much the app is used, whether it is installed, and whether notifications are
+// allowed. Allowing notifications is the one of these the app can ask for.
+function _showProtectionState() {
+    const label = _el('drawerProtectState');
+    if (label) label.textContent = _persistGranted ? 'On' : 'Off';
+}
+
+function openDataProtection() {
+    closeDrawer();
+    _ensurePersistentStorage().then(on => {
+        _showProtectionState();
+        if (on) return showInfoDialog('Protection Is On', 'Chrome will not clear this app\'s data on its own. Clearing site data or uninstalling can still erase it, so keep exporting backups.');
+        showConfirmDialog('Protect Your Data', 'Chrome has not protected this app\'s data yet. Tap Continue, then Allow notifications: this helps Chrome agree. The app does not send any.', 'Continue', _requestProtection);
+    });
+}
+
+async function _requestProtection() {
+    let permission = 'unsupported';
+    try { if (window.Notification) permission = await Notification.requestPermission(); } catch (e) {}
+    const on = await _ensurePersistentStorage();
+    _showProtectionState();
+    _recordStorageEvent(`protection requested: ${on ? 'granted' : 'refused'} (notifications ${permission})`);
+    setTimeout(() => { // after the question dialog has closed
+        if (on) showInfoDialog('Protection Is On', 'Chrome will not clear this app\'s data on its own. Keep exporting backups too.');
+        else showInfoDialog('Still Not Protected', (permission === 'granted' ? 'Chrome refused for now. ' : 'Notifications are not allowed for this app. Allow them in Chrome\'s site settings, then try again. ') + 'Export a backup to keep your data safe.');
+    }, 300);
+}
+
+// At start: if there is data to lose and no protection, say so (at most once a day)
+async function _warnIfUnprotected() {
+    const on = await _ensurePersistentStorage();
+    _showProtectionState();
+    if (on || !navigator.storage || !navigator.storage.persist) return;
+    const today = new Date().toDateString();
+    if (localStorage.getItem('smProtectAsked') === today) return;
+    const count = await _dbRequest(db.transaction('subjects').objectStore('subjects').count());
+    if (!count || document.querySelector('.modal.show, .confirm-dialog.show, .subject-selector-modal.show')) return;
+    localStorage.setItem('smProtectAsked', today);
+    openDataProtection();
+}
 
 // ── Init ───────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
@@ -1760,7 +1803,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         loadSubjects();
         loadHomeTitle();
         loadMaterialsTitle();
-        _checkShareInbox().catch(err => console.error('Share inbox error:', err));
+        _checkShareInbox().catch(err => console.error('Share inbox error:', err))
+            .then(() => setTimeout(() => _warnIfUnprotected().catch(() => {}), 1500));
         // Materials load on first visit: preloading kept every file in memory from startup
         // "Materials" home-screen shortcut (manifest.json → ?tab=materials)
         if (new URLSearchParams(location.search).get('tab') === 'materials') materialsTabHandler();
