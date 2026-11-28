@@ -722,29 +722,6 @@
         /* ── iOS-style motion ─────────────────────────────────────────────── */
         :root { --ios:cubic-bezier(0.32,0.72,0,1); --anim-spring:cubic-bezier(0.32,0.72,0,1); }
 
-        /* Screen changes (View Transitions: both screens are snapshots, so no black gap) */
-        #sharedBottomNav { view-transition-name:bottom-nav; }
-        ::view-transition-group(*) { animation-duration:0.4s; animation-timing-function:var(--ios); }
-        html[data-nav]::view-transition-old(root),
-        html[data-nav]::view-transition-new(root) { animation-duration:0.4s; animation-timing-function:var(--ios); animation-fill-mode:both; mix-blend-mode:normal; }
-        /* open a subject: it slides in over the current screen */
-        html[data-nav="push"]::view-transition-old(root) { animation-name:vtUnder; }
-        html[data-nav="push"]::view-transition-new(root) { animation-name:vtFromRight; box-shadow:-12px 0 32px rgba(0,0,0,0.6); }
-        /* close it: it slides away and reveals the screen underneath */
-        html[data-nav="pop"]::view-transition-old(root) { animation-name:vtToRight; z-index:2; box-shadow:-12px 0 32px rgba(0,0,0,0.6); }
-        html[data-nav="pop"]::view-transition-new(root) { animation-name:vtReveal; z-index:1; }
-        /* Home <-> Materials: short slide with a cross-fade */
-        html[data-nav^="tab"]::view-transition-old(root) { animation:vtFadeOut 0.18s ease-out both; }
-        html[data-nav="tab-forward"]::view-transition-new(root) { animation:vtTabFromRight 0.34s var(--ios) both; }
-        html[data-nav="tab-back"]::view-transition-new(root) { animation:vtTabFromLeft 0.34s var(--ios) both; }
-        @keyframes vtFromRight { from { transform:translateX(100%); } to { transform:none; } }
-        @keyframes vtToRight { from { transform:none; } to { transform:translateX(100%); } }
-        @keyframes vtUnder { from { transform:none; filter:brightness(1); } to { transform:translateX(-28%); filter:brightness(0.6); } }
-        @keyframes vtReveal { from { transform:translateX(-28%); filter:brightness(0.6); } to { transform:none; filter:brightness(1); } }
-        @keyframes vtFadeOut { to { opacity:0; } }
-        @keyframes vtTabFromRight { from { opacity:0; transform:translateX(36px); } to { opacity:1; transform:none; } }
-        @keyframes vtTabFromLeft { from { opacity:0; transform:translateX(-36px); } to { opacity:1; transform:none; } }
-
         /* Dialogs, sheets, popups, drawer */
         @keyframes modalIn { from { transform:scale(1.1); opacity:0; } to { transform:scale(1); opacity:1; } }
         @keyframes modalOut { from { transform:scale(1); opacity:1; } to { transform:scale(0.95); opacity:0; } }
@@ -759,6 +736,14 @@
         @keyframes popupFadeIn { from { opacity:0; transform:scale(0.6); } to { opacity:1; transform:scale(1); } }
         .side-drawer { transition:transform 0.42s var(--ios); }
         .drawer-overlay { transition:opacity 0.42s var(--ios), visibility 0.42s var(--ios); }
+
+        /* Import from the Share menu: a sheet that rises from the bottom */
+        #shareImportModal { align-items:flex-end; padding:0; }
+        #shareImportModal.show { animation:shareDim 0.3s ease-out both; } /* dim only: the sheet stays solid */
+        @keyframes shareDim { from { background:transparent; } }
+        #shareImportModal .subject-selector-sheet { width:100%; max-width:520px; border-radius:22px 22px 0 0; padding-bottom:var(--safe-bottom); }
+        #shareImportModal.show .subject-selector-sheet { animation:sheetSlideUp 0.5s var(--ios) both; }
+        #shareImportModal.hiding .subject-selector-sheet { animation:sheetSlideDown 0.22s cubic-bezier(0.4,0,1,1) both; }
 
         /* Press feedback: shrink quickly, spring back gently */
         .subject-card, .btn, .detail-overlay-btn, .add-material-btn, .filter-chip, .subject-selector-confirm,
@@ -775,7 +760,6 @@
                 animation-iteration-count:1 !important;
                 transition-duration:0.01ms !important;
             }
-            ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation:none !important; }
         }
     </style>
 </head>
@@ -785,8 +769,8 @@
 <div class="side-drawer" id="sideDrawer" onclick="handleDrawerBgClick(event)">
     <div class="drawer-header"><h2>Study Manager</h2><p>Organize your studies</p></div>
     <div class="drawer-menu">
-        <button class="drawer-menu-item active" onclick="showView('home');closeDrawer();" data-testid="drawer-home"><i class="fas fa-home"></i> Home</button>
-        <button class="drawer-menu-item" onclick="materialsTabHandler();closeDrawer();" data-testid="drawer-materials"><i class="fas fa-folder"></i> Materials</button>
+        <button class="drawer-menu-item active" onclick="closeDrawer();homeNavHandler();" data-testid="drawer-home"><i class="fas fa-home"></i> Home</button>
+        <button class="drawer-menu-item" onclick="closeDrawer();materialsTabHandler();" data-testid="drawer-materials"><i class="fas fa-folder"></i> Materials</button>
 
         <!-- Import (direct, no accordion) -->
         <button class="drawer-menu-item" id="importDirectBtn" onclick="_triggerImportFilePicker()" data-testid="drawer-import">
@@ -1287,11 +1271,159 @@
 let db;
 const DB_NAME    = 'StudyManagerDB';
 const DB_VERSION = 10; // bumped high to always exceed any version stored by a previous HTML file
+// ── Data-loss recorder: notes in localStorage what happened ──────────────────
+const HEALTH_KEY = 'smHealth';
+let _dbWasCreated = false;
+function _readHealth() {
+    try { return JSON.parse(localStorage.getItem(HEALTH_KEY)) || {}; } catch (e) { return {}; }
+}
+function _writeHealth(patch) {
+    try { localStorage.setItem(HEALTH_KEY, JSON.stringify(Object.assign(_readHealth(), patch))); } catch (e) {}
+}
+function _recordStorageEvent(what) {
+    const log = (_readHealth().log || []).concat(new Date().toLocaleString() + ': ' + what);
+    _writeHealth({ log: log.slice(-20) });
+}
+
+// ── Safety copy ──────────────────────────────────────────────────────────────
+// Every subject and file is mirrored into the app's private file storage (OPFS),
+// which is separate from both the database and the offline caches. If the
+// database comes back new or emptied, the copy is restored automatically.
+// Only deletes made by the app remove anything from the copy.
+const SAFETY_DIR = 'sm-safety';
+const SAFETY_FILE = /^(subjects|content)-(\d+)\.json$/;
+const ALIVE_KEY = 'meta:alive'; // lives in the database; missing = new or emptied
+const _safetySupported = !!(navigator.storage && navigator.storage.getDirectory);
+const _safetyDirty = new Map(); // file name -> [store, id, deleted]
+let _safetyChain = Promise.resolve(), _safetyTimer = null, _safetyWarned = false;
+
+const _safetyDir = () => navigator.storage.getDirectory().then(root => root.getDirectoryHandle(SAFETY_DIR, { create: true }));
+const _dbRequest = req => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+});
+const _dbWrite = (store, record) => new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).put(record);
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+});
+
+function _markSafety(store, id, deleted) {
+    if ((store !== 'subjects' && store !== 'content') || typeof id !== 'number') return;
+    _safetyDirty.set(`${store}-${id}.json`, [store, id, deleted]);
+    clearTimeout(_safetyTimer);
+    _safetyTimer = setTimeout(_flushSafety, 500);
+}
+// Notice every write, wherever in the app it happens
+function _watchWrite(tx, store, id, deleted) {
+    tx.addEventListener('complete', () => _markSafety(store, id, deleted));
+}
+['add', 'put', 'delete'].forEach(method => {
+    const original = IDBObjectStore.prototype[method];
+    IDBObjectStore.prototype[method] = function (...args) {
+        const req = original.apply(this, args), store = this.name, tx = this.transaction;
+        if (method === 'delete') _watchWrite(tx, store, args[0], true);
+        else req.addEventListener('success', () => _watchWrite(tx, store, req.result, false));
+        return req;
+    };
+});
+['update', 'delete'].forEach(method => {
+    const original = IDBCursor.prototype[method];
+    IDBCursor.prototype[method] = function (...args) {
+        const os = this.source.objectStore || this.source, id = this.primaryKey;
+        const req = original.apply(this, args);
+        _watchWrite(os.transaction, os.name, id, method === 'delete');
+        return req;
+    };
+});
+
+function _safetyFailed(err) {
+    console.warn('Safety copy failed:', err);
+    if (_safetyWarned) return;
+    _safetyWarned = true;
+    _recordStorageEvent('safety copy could not be saved: ' + (err && err.name));
+    showInfoDialog('Safety Copy Not Saved', 'Your latest change has no safety copy. Your phone storage may be full. Please export a backup.');
+}
+
+function _flushSafety() {
+    _safetyChain = _safetyChain.then(async () => {
+        if (!db || !_safetySupported || !_safetyDirty.size) return;
+        const dir = await _safetyDir();
+        for (const [name, [store, id, deleted]] of [..._safetyDirty]) {
+            _safetyDirty.delete(name);
+            if (deleted) {
+                await dir.removeEntry(name).catch(err => { if (err.name !== 'NotFoundError') throw err; });
+                continue;
+            }
+            const record = await _dbRequest(db.transaction(store).objectStore(store).get(id));
+            if (!record) continue;
+            const writable = await (await dir.getFileHandle(name, { create: true })).createWritable();
+            await writable.write(JSON.stringify(record));
+            await writable.close(); // the old version is replaced only now
+        }
+    }).catch(_safetyFailed);
+    return _safetyChain;
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') _flushSafety(); });
+
+async function _safetyNames() {
+    const names = [];
+    for await (const name of (await _safetyDir()).keys()) if (SAFETY_FILE.test(name)) names.push(name);
+    return names.sort((a, b) => b.localeCompare(a)); // subjects before content
+}
+
+// Brings back whatever a new or emptied database is missing. The marker is set
+// only after everything succeeded, so an interrupted restore runs again.
+async function _restoreIfWiped() {
+    const restored = { subjects: 0, content: 0 };
+    if (await _dbRequest(db.transaction('pdfThumbs').objectStore('pdfThumbs').getKey(ALIVE_KEY))) return restored;
+    if (_safetySupported) {
+        const dir = await _safetyDir();
+        for (const name of await _safetyNames()) { // one at a time: files can be large
+            const [, store, id] = SAFETY_FILE.exec(name);
+            if (await _dbRequest(db.transaction(store).objectStore(store).getKey(Number(id)))) continue;
+            let record;
+            try { record = JSON.parse(await (await (await dir.getFileHandle(name)).getFile()).text()); }
+            catch (e) { _recordStorageEvent('unreadable safety file: ' + name); continue; }
+            await _dbWrite(store, record);
+            restored[store]++;
+        }
+    }
+    await _dbWrite('pdfThumbs', { id: ALIVE_KEY });
+    return restored;
+}
+
+// Copies anything not yet in the safety copy
+async function _backfillSafety() {
+    if (!_safetySupported) return;
+    const dir = await _safetyDir();
+    const have = new Set();
+    for (const name of await _safetyNames()) {
+        if ((await (await dir.getFileHandle(name)).getFile()).size) have.add(name);
+    }
+    for (const store of ['subjects', 'content']) {
+        const ids = await _dbRequest(db.transaction(store).objectStore(store).getAllKeys());
+        ids.forEach(id => { if (!have.has(`${store}-${id}.json`)) _markSafety(store, id, false); });
+    }
+}
+
 const openDB = () => new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onerror   = () => reject(req.error);
-    req.onsuccess = () => { db = req.result; resolve(db); };
+    req.onsuccess = () => {
+        db = req.result;
+        db.addEventListener('versionchange', ev => _recordStorageEvent(ev.newVersion === null ? 'database deleted by another page' : 'database changed by another page'));
+        db.addEventListener('close', () => {
+            // The browser dropped the database while the app was open: restart so it restores
+            _recordStorageEvent('browser closed the database unexpectedly');
+            if (!sessionStorage.getItem('smReloaded')) { sessionStorage.setItem('smReloaded', '1'); location.reload(); }
+        });
+        resolve(db);
+    };
     req.onupgradeneeded = e => {
+        if (e.oldVersion === 0) _dbWasCreated = true;
+        if (e.dataLoss && e.dataLoss !== 'none') _recordStorageEvent('browser reported data loss: ' + (e.dataLossMessage || e.dataLoss));
         db = e.target.result;
         // Safe create: only create stores that don't already exist (preserves existing data)
         if (!db.objectStoreNames.contains('subjects'))
@@ -1608,6 +1740,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
 
         await openDB();
+        try {
+            const restored = await _restoreIfWiped();
+            if (restored.subjects || restored.content) {
+                _recordStorageEvent(`restored ${restored.subjects} subject(s) and ${restored.content} file(s) from the safety copy; database ${_dbWasCreated ? 'had been removed' : 'still existed'}`);
+                showInfoDialog('Data Restored', `${restored.subjects} subject(s) and ${restored.content} file(s) had disappeared and were restored automatically.`);
+            }
+        } catch (err) {
+            _recordStorageEvent('restore failed: ' + (err && err.name));
+            showInfoDialog('Restore Failed', 'Your data could not be restored this time. Do not clear anything; close and reopen the app.');
+        }
+        _backfillSafety().catch(_safetyFailed);
         await _preloadThumbs();
         loadSubjects();
         loadHomeTitle();
@@ -1959,7 +2102,7 @@ function _preloadThumbs() {
         const tx = db.transaction('pdfThumbs', 'readonly');
         tx.objectStore('pdfThumbs').getAll().onsuccess = e => e.target.result.forEach(r => {
             if (typeof r.id === 'number') _pdfThumbCache.set(r.id, r.dataURL);
-            else _thumbCopies.set(r.id.slice('copy:'.length), { sig: r.sig, out: r.dataURL });
+            else if (r.id.startsWith('copy:')) _thumbCopies.set(r.id.slice('copy:'.length), { sig: r.sig, out: r.dataURL });
         });
         tx.oncomplete = tx.onabort = resolve;
     });
@@ -2296,20 +2439,62 @@ let _homeScrollY = 0;
 // ── Subject Detail ─────────────────────────────────────────────────────────────
 // ── Screen transitions ───────────────────────────────────────────────────────
 // kind: 'push' | 'pop' | 'tab-forward' | 'tab-back' | null (no animation)
-let _navChanging = false, _navLatest = null;
+// Moves the real screens with transform/opacity, which run off the main thread.
+let _navAnim = null; // the animation in progress: { done, finish }
 function _navTransition(kind, change) {
-    if (!kind || _navChanging || !document.startViewTransition || document.hidden ||
-        _el('sideDrawer').classList.contains('open') ||
+    if (_navAnim) _navAnim.finish(); // a new tap always wins
+    if (!kind || document.hidden || !document.body.animate ||
         matchMedia('(prefers-reduced-motion: reduce)').matches) { change(); return; }
-    const root = document.documentElement;
-    root.dataset.nav = kind;
-    const transition = document.startViewTransition(() => {
-        _navChanging = true; // navigation calls made by "change" belong to this transition
-        try { change(); } finally { _navChanging = false; }
+
+    const home = _el('homeView'), detail = _el('subjectDetailView'), materials = _el('materialsView');
+    const leaving = _isShown('subjectDetailView') ? detail : _isShown('materialsView') ? materials : home;
+    const leftAt = window.scrollY;
+    change();
+    const entering = _isShown('subjectDetailView') ? detail : _isShown('materialsView') ? materials : home;
+    if (entering === leaving) return;
+
+    const restore = [];
+    const style = (el, css) => {
+        const before = el.getAttribute('style');
+        restore.push(() => before === null ? el.removeAttribute('style') : el.setAttribute('style', before));
+        Object.assign(el.style, css);
+    };
+    // Keeps the screen being left visible, exactly where it was
+    const hold = zIndex => style(leaving, {
+        display: 'block', visibility: 'visible', position: 'fixed', left: '0', width: '100%',
+        top: -leftAt + 'px', minHeight: `calc(100vh + ${leftAt}px)`, background: 'var(--bg-page)', zIndex
     });
-    _navLatest = transition;
-    transition.ready.catch(() => {}); // skipped when another navigation starts
-    transition.finished.finally(() => { if (_navLatest === transition) delete root.dataset.nav; });
+    const solid = { position: 'relative', background: 'var(--bg-page)', minHeight: '100vh' };
+    const run = (el, frames, duration) => el.animate(frames, { duration, easing: 'cubic-bezier(0.32,0.72,0,1)', fill: 'both' });
+    const aside = { transform: 'translate3d(-28%,0,0)', opacity: 0.5 }, rest = { transform: 'translate3d(0,0,0)', opacity: 1 };
+    const off = { transform: 'translate3d(100%,0,0)' }, on = { transform: 'translate3d(0,0,0)' };
+    let animations;
+    if (kind === 'push') {
+        hold('1');
+        style(entering, Object.assign({ zIndex: '2', boxShadow: '-12px 0 32px rgba(0,0,0,0.6)' }, solid));
+        animations = [run(entering, [off, on], 420), run(leaving, [rest, aside], 420)];
+    } else if (kind === 'pop') {
+        hold('2');
+        animations = [run(leaving, [on, off], 380), run(entering, [aside, rest], 380)];
+    } else {
+        const x = kind === 'tab-forward' ? 40 : -40;
+        animations = [run(entering, [{ transform: `translate3d(${x}px,0,0)`, opacity: 0.2 }, rest], 300)];
+    }
+
+    let resolve;
+    const current = {
+        done: new Promise(r => { resolve = r; }),
+        finish() {
+            if (_navAnim !== current) return;
+            _navAnim = null;
+            animations.forEach(a => a.cancel());
+            restore.forEach(undo => undo());
+            resolve();
+        }
+    };
+    _navAnim = current;
+    animations[0].onfinish = () => current.finish();
+    setTimeout(() => current.finish(), 600); // in case the finish event never arrives
 }
 const _isShown = id => _el(id).classList.contains('show');
 function openSubject(id, title) { _navTransition('push', () => _openSubjectNow(id, title)); }
@@ -2450,7 +2635,8 @@ function loadContent() {
     bySubject.getAll(IDBKeyRange.only(sid)).onsuccess = e => {
         const items = e.target.result.sort((a, b) => a.order - b.order);
         _contentCacheMap[sid] = items;
-        if (sid === currentSubjectId) displayContent(items);
+        const render = () => { if (sid === currentSubjectId) displayContent(items); };
+        if (_navAnim) _navAnim.done.then(render); else render();
     };
 }
 
@@ -2642,8 +2828,9 @@ async function _openShareImport(found, skipped) {
     _el('shareImportSubjects').innerHTML = '';
     _sortByHomeOrder(await _idbGetAll('subjects')).forEach(s => _addShareSubjectRow(s));
     _updateShareButton();
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 300)));
     _el('shareImportModal').classList.add('show');
-    setTimeout(_drawSharePreviews, 260); // after the opening animation
+    setTimeout(_drawSharePreviews, 550); // after the opening animation
 }
 
 async function _drawSharePreviews() {
