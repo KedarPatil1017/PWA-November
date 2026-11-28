@@ -261,8 +261,7 @@
 
         /* ── SUBJECT DETAIL ── */
         .subject-detail { display:none; }
-        .subject-detail.show { display:block; animation:detailSlideIn 0.22s cubic-bezier(0.22,1,0.36,1); }
-        @keyframes detailSlideIn { from { transform:translate3d(0,18px,0); } to { transform:none; } }
+        .subject-detail.show { display:block; }
         .detail-header { display:none !important; }
         .back-btn { background:none; border:none; color:var(--text-primary); font-size:1.2rem; cursor:pointer; padding:4px; display:flex; align-items:center; justify-content:center; min-width:44px; min-height:44px; }
         .detail-header-title { display:none; }
@@ -720,6 +719,55 @@
         .mat-select-bar-btn.msb-cancel i { color:var(--text-muted); }
         .mat-select-bar-btn:active { background:rgba(255,255,255,0.06); }
 
+        /* ── iOS-style motion ─────────────────────────────────────────────── */
+        :root { --ios:cubic-bezier(0.32,0.72,0,1); --anim-spring:cubic-bezier(0.32,0.72,0,1); }
+
+        /* Screen changes (View Transitions: both screens are snapshots, so no black gap) */
+        #sharedBottomNav { view-transition-name:bottom-nav; }
+        ::view-transition-group(*) { animation-duration:0.4s; animation-timing-function:var(--ios); }
+        html[data-nav]::view-transition-old(root),
+        html[data-nav]::view-transition-new(root) { animation-duration:0.4s; animation-timing-function:var(--ios); animation-fill-mode:both; mix-blend-mode:normal; }
+        /* open a subject: it slides in over the current screen */
+        html[data-nav="push"]::view-transition-old(root) { animation-name:vtUnder; }
+        html[data-nav="push"]::view-transition-new(root) { animation-name:vtFromRight; box-shadow:-12px 0 32px rgba(0,0,0,0.6); }
+        /* close it: it slides away and reveals the screen underneath */
+        html[data-nav="pop"]::view-transition-old(root) { animation-name:vtToRight; z-index:2; box-shadow:-12px 0 32px rgba(0,0,0,0.6); }
+        html[data-nav="pop"]::view-transition-new(root) { animation-name:vtReveal; z-index:1; }
+        /* Home <-> Materials: short slide with a cross-fade */
+        html[data-nav^="tab"]::view-transition-old(root) { animation:vtFadeOut 0.18s ease-out both; }
+        html[data-nav="tab-forward"]::view-transition-new(root) { animation:vtTabFromRight 0.34s var(--ios) both; }
+        html[data-nav="tab-back"]::view-transition-new(root) { animation:vtTabFromLeft 0.34s var(--ios) both; }
+        @keyframes vtFromRight { from { transform:translateX(100%); } to { transform:none; } }
+        @keyframes vtToRight { from { transform:none; } to { transform:translateX(100%); } }
+        @keyframes vtUnder { from { transform:none; filter:brightness(1); } to { transform:translateX(-28%); filter:brightness(0.6); } }
+        @keyframes vtReveal { from { transform:translateX(-28%); filter:brightness(0.6); } to { transform:none; filter:brightness(1); } }
+        @keyframes vtFadeOut { to { opacity:0; } }
+        @keyframes vtTabFromRight { from { opacity:0; transform:translateX(36px); } to { opacity:1; transform:none; } }
+        @keyframes vtTabFromLeft { from { opacity:0; transform:translateX(-36px); } to { opacity:1; transform:none; } }
+
+        /* Dialogs, sheets, popups, drawer */
+        @keyframes modalIn { from { transform:scale(1.1); opacity:0; } to { transform:scale(1); opacity:1; } }
+        @keyframes modalOut { from { transform:scale(1); opacity:1; } to { transform:scale(0.95); opacity:0; } }
+        .modal.show .modal-content, .confirm-dialog.show .confirm-dialog-content, .subject-selector-modal.show .subject-selector-sheet,
+        .rename-material-modal.show .modal-content, .rename-popup-overlay.show .rename-popup-box { animation:modalIn 0.32s var(--ios) both; }
+        .modal.hiding .modal-content, .confirm-dialog.hiding .confirm-dialog-content, .subject-selector-modal.hiding .subject-selector-sheet,
+        .rename-material-modal.hiding .modal-content, .rename-popup-overlay.hiding .rename-popup-box { animation:modalOut 0.2s ease-in both; }
+        @keyframes sheetSlideUp { from { transform:translateY(100%); } to { transform:translateY(0); } }
+        @keyframes sheetSlideDown { from { transform:translateY(0); } to { transform:translateY(100%); } }
+        .home-select-modal.show .home-select-sheet, .reorder-modal.show .reorder-sheet { animation:sheetSlideUp 0.45s var(--ios) both; }
+        .home-select-modal.hiding .home-select-sheet, .reorder-modal.hiding .reorder-sheet { animation:sheetSlideDown 0.22s cubic-bezier(0.4,0,1,1) both; }
+        @keyframes popupFadeIn { from { opacity:0; transform:scale(0.6); } to { opacity:1; transform:scale(1); } }
+        .side-drawer { transition:transform 0.42s var(--ios); }
+        .drawer-overlay { transition:opacity 0.42s var(--ios), visibility 0.42s var(--ios); }
+
+        /* Press feedback: shrink quickly, spring back gently */
+        .subject-card, .btn, .detail-overlay-btn, .add-material-btn, .filter-chip, .subject-selector-confirm,
+        .home-select-sheet-export-btn, .nav-item i { transition:transform 0.35s var(--ios), background-color 0.2s, opacity 0.2s; }
+        .subject-card:active, .btn:active, .filter-chip:active, .subject-selector-confirm:active:not(:disabled),
+        .home-select-sheet-export-btn:active { transform:scale(0.96); transition-duration:0.08s; }
+        .detail-overlay-btn:active, .add-material-btn:active, .nav-item:active i { transform:scale(0.85); transition-duration:0.08s; }
+        .drag-active .subject-card:active { transform:none; }
+
         /* ── Reduced motion: cut all transitions/animations for low-end/accessibility ── */
         @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after {
@@ -727,6 +775,7 @@
                 animation-iteration-count:1 !important;
                 transition-duration:0.01ms !important;
             }
+            ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation:none !important; }
         }
     </style>
 </head>
@@ -2245,7 +2294,35 @@ function deleteSubjectImage() {
 
 let _homeScrollY = 0;
 // ── Subject Detail ─────────────────────────────────────────────────────────────
-function openSubject(id, title) {
+// ── Screen transitions ───────────────────────────────────────────────────────
+// kind: 'push' | 'pop' | 'tab-forward' | 'tab-back' | null (no animation)
+let _navChanging = false, _navLatest = null;
+function _navTransition(kind, change) {
+    if (!kind || _navChanging || !document.startViewTransition || document.hidden ||
+        _el('sideDrawer').classList.contains('open') ||
+        matchMedia('(prefers-reduced-motion: reduce)').matches) { change(); return; }
+    const root = document.documentElement;
+    root.dataset.nav = kind;
+    const transition = document.startViewTransition(() => {
+        _navChanging = true; // navigation calls made by "change" belong to this transition
+        try { change(); } finally { _navChanging = false; }
+    });
+    _navLatest = transition;
+    transition.ready.catch(() => {}); // skipped when another navigation starts
+    transition.finished.finally(() => { if (_navLatest === transition) delete root.dataset.nav; });
+}
+const _isShown = id => _el(id).classList.contains('show');
+function openSubject(id, title) { _navTransition('push', () => _openSubjectNow(id, title)); }
+function goBackToHome() { _navTransition(_isShown('subjectDetailView') ? 'pop' : null, _goBackToHomeNow); }
+function homeNavHandler() {
+    _navTransition(_isShown('subjectDetailView') ? 'pop' : _isShown('materialsView') ? 'tab-back' : null, _homeNavHandlerNow);
+}
+function materialsTabHandler() {
+    const alreadyThere = _isShown('materialsView') && !_isShown('subjectDetailView');
+    _navTransition(alreadyThere ? null : 'tab-forward', _materialsTabHandlerNow);
+}
+
+function _openSubjectNow(id, title) {
     // Capture search state BEFORE clearing, so back button can restore it
     const bar = _el('searchBar'), btn = _el('searchClearBtn');
     _homeScrollY = window.scrollY;
@@ -2322,7 +2399,7 @@ function makeInfoRow(label, value, field) {
     return row;
 }
 
-function goBackToHome() {
+function _goBackToHomeNow() {
     exitContentSelectMode();
     if (_fromSearch && _lastSearchQuery) {
         _el('subjectDetailView').classList.remove('show');
@@ -4310,7 +4387,7 @@ function _resetMaterialsSearch() {
 }
 
 // ── Nav handlers ──────────────────────────────────────────────────────────────
-function homeNavHandler() {
+function _homeNavHandlerNow() {
     // Reset both searches instantly (sync) before any async work — no lingering state
     exitHomeSelectMode();
     exitMaterialsSelectMode();
@@ -4344,7 +4421,7 @@ function toggleMaterialsSearchClear() {
     if (bar.value.length > 0)             btn.classList.add('visible');
     else if (document.activeElement !== bar) { btn.classList.remove('visible'); searchMaterials(); }
 }
-function materialsTabHandler() {
+function _materialsTabHandlerNow() {
     // Reset home search instantly so nothing lingers when returning
     _resetHomeSearch();
     exitMaterialsSelectMode();
