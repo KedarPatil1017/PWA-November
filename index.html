@@ -776,7 +776,6 @@
     <div class="drawer-menu">
         <button class="drawer-menu-item active" onclick="closeDrawer();homeNavHandler();" data-testid="drawer-home"><i class="fas fa-home"></i> Home</button>
         <button class="drawer-menu-item" onclick="closeDrawer();materialsTabHandler();" data-testid="drawer-materials"><i class="fas fa-folder"></i> Materials</button>
-        <button class="drawer-menu-item" onclick="openDataProtection()" data-testid="drawer-protect"><i class="fas fa-shield-alt"></i> Data Protection <span id="drawerProtectState" style="margin-left:auto;opacity:0.6;font-size:0.8rem;"></span></button>
 
         <!-- Import (direct, no accordion) -->
         <button class="drawer-menu-item" id="importDirectBtn" onclick="_triggerImportFilePicker()" data-testid="drawer-import">
@@ -1322,6 +1321,9 @@ const _dbWrite = (store, record) => new Promise((resolve, reject) => {
 
 function _markSafety(store, id, deleted) {
     if ((store !== 'subjects' && store !== 'content') || typeof id !== 'number') return;
+    // Files are not copied: a second copy of a large library can fill the phone,
+    // and writes failing for lack of room put the database itself at risk.
+    if (store === 'content' && !deleted) return;
     _safetyDirty.set(`${store}-${id}.json`, [store, id, deleted]);
     clearTimeout(_safetyTimer);
     _safetyTimer = setTimeout(_flushSafety, 500);
@@ -1492,9 +1494,20 @@ async function _backfillSafety() {
     for (const name of await _safetyNames()) {
         if ((await (await dir.getFileHandle(name)).getFile()).size) have.add(name);
     }
-    for (const store of ['subjects', 'content']) {
-        const ids = await _dbRequest(db.transaction(store).objectStore(store).getAllKeys());
-        ids.forEach(id => { if (!have.has(`${store}-${id}.json`)) _markSafety(store, id, false); });
+    const ids = await _dbRequest(db.transaction('subjects').objectStore('subjects').getAllKeys());
+    ids.forEach(id => { if (!have.has(`subjects-${id}.json`)) _markSafety('subjects', id, false); });
+}
+
+// Frees the space taken by file copies made by earlier versions. A copy is removed
+// only when the same file is confirmed to be in the database.
+async function _dropFileCopies() {
+    if (!_safetySupported) return;
+    const dir = await _safetyDir();
+    for (const name of await _safetyNames()) {
+        const [, store, id] = SAFETY_FILE.exec(name);
+        if (store !== 'content') continue;
+        if (await _dbRequest(db.transaction('content').objectStore('content').getKey(Number(id))) === undefined) continue;
+        await dir.removeEntry(name).catch(() => {});
     }
 }
 
@@ -1775,49 +1788,7 @@ async function _ensurePersistentStorage() {
     } catch (e) {}
     return _persistGranted;
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensurePersistentStorage().then(_showProtectionState); });
-
-// Chrome never asks the user: it grants or silently refuses protection, judging by
-// how much the app is used, whether it is installed, and whether notifications are
-// allowed. Allowing notifications is the one of these the app can ask for.
-function _showProtectionState() {
-    const label = _el('drawerProtectState');
-    if (label) label.textContent = _persistGranted ? 'On' : 'Off';
-}
-
-function openDataProtection() {
-    closeDrawer();
-    _ensurePersistentStorage().then(on => {
-        _showProtectionState();
-        if (on) return showInfoDialog('Protection Is On', 'Chrome will not clear this app\'s data on its own. Clearing site data or uninstalling can still erase it, so keep exporting backups.');
-        showConfirmDialog('Protect Your Data', 'Chrome has not protected this app\'s data yet. Tap Continue, then Allow notifications: this helps Chrome agree. The app does not send any.', 'Continue', _requestProtection);
-    });
-}
-
-async function _requestProtection() {
-    let permission = 'unsupported';
-    try { if (window.Notification) permission = await Notification.requestPermission(); } catch (e) {}
-    const on = await _ensurePersistentStorage();
-    _showProtectionState();
-    _recordStorageEvent(`protection requested: ${on ? 'granted' : 'refused'} (notifications ${permission})`);
-    setTimeout(() => { // after the question dialog has closed
-        if (on) showInfoDialog('Protection Is On', 'Chrome will not clear this app\'s data on its own. Keep exporting backups too.');
-        else showInfoDialog('Still Not Protected', (permission === 'granted' ? 'Chrome refused for now. ' : 'Notifications are not allowed for this app. Allow them in Chrome\'s site settings, then try again. ') + 'Export a backup to keep your data safe.');
-    }, 300);
-}
-
-// At start: if there is data to lose and no protection, say so (at most once a day)
-async function _warnIfUnprotected() {
-    const on = await _ensurePersistentStorage();
-    _showProtectionState();
-    if (on || !navigator.storage || !navigator.storage.persist) return;
-    const today = new Date().toDateString();
-    if (localStorage.getItem('smProtectAsked') === today) return;
-    const count = await _dbRequest(db.transaction('subjects').objectStore('subjects').count());
-    if (!count || document.querySelector('.modal.show, .confirm-dialog.show, .subject-selector-modal.show')) return;
-    localStorage.setItem('smProtectAsked', today);
-    openDataProtection();
-}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensurePersistentStorage(); });
 
 // ── Init ───────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
@@ -1880,20 +1851,23 @@ document.addEventListener('DOMContentLoaded', async () => {
             const restored = await _restoreIfWiped();
             if (restored.subjects || restored.content) {
                 _recordStorageEvent(`restored ${restored.subjects} subject(s) and ${restored.content} file(s) from the safety copy; database ${_dbWasCreated ? 'had been removed' : 'still existed'}`);
-                showInfoDialog('Data Restored', `${restored.subjects} subject(s) and ${restored.content} file(s) had disappeared and were restored automatically.`);
+                showInfoDialog('Data Restored', restored.content
+                    ? `${restored.subjects} subject(s) and ${restored.content} file(s) had disappeared and were restored automatically.`
+                    : `${restored.subjects} subject(s) had disappeared and were restored. Their files were not: use Import Data with your latest backup.`);
             }
         } catch (err) {
             _recordStorageEvent('restore failed: ' + (err && err.name));
             showInfoDialog('Restore Failed', 'Your data could not be restored this time. Do not clear anything; close and reopen the app.');
         }
+        // free the old copies first (this also runs if a restore failed for lack of room)
+        await _dropFileCopies().catch(err => console.warn('Old file copies:', err));
         _backfillSafety().catch(_safetyFailed);
         await _preloadThumbs();
         loadSubjects();
         setTimeout(() => _buildFileIndex().catch(err => console.warn('File list index:', err)), 2500);
         loadHomeTitle();
         loadMaterialsTitle();
-        _checkShareInbox().catch(err => console.error('Share inbox error:', err))
-            .then(() => setTimeout(() => _warnIfUnprotected().catch(() => {}), 1500));
+        _checkShareInbox().catch(err => console.error('Share inbox error:', err));
         // Materials load on first visit: preloading kept every file in memory from startup
         // "Materials" home-screen shortcut (manifest.json → ?tab=materials)
         if (new URLSearchParams(location.search).get('tab') === 'materials') materialsTabHandler();
@@ -5161,7 +5135,7 @@ async function _mergeIntoDb(incomingSubjects, incomingContent) {
         _recordStorageEvent(`import finished: ${written} files written`);
     } catch (err) {
         _recordStorageEvent(`import stopped after ${written} files: ${err && err.name}`);
-        throw new Error(`Import stopped after ${written} file(s). Import the same backup again to add the rest. (${err && err.name})`);
+        throw new Error(`Import stopped after ${written} file(s). Check that your phone has free storage, then import the same backup again to add the rest. (${err && err.name})`);
     } finally {
         _importing = false;
         _markSafetyLater();
