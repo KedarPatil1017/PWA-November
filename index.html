@@ -975,7 +975,7 @@
         </div>
     </div>
     <div class="materials-content" id="materialsContent">
-        <div class="empty-materials" id="emptyMaterials"><i class="fas fa-folder-open"></i><p>No materials yet</p><p style="font-size:0.8rem;color:#444;">Add subjects in Home tab to upload materials</p></div>
+        <div class="empty-materials" id="emptyMaterials" style="display:none;"><i class="fas fa-folder-open"></i><p>No materials yet</p><p style="font-size:0.8rem;color:#444;">Add subjects in Home tab to upload materials</p></div>
     </div>
     </div>
 </div>
@@ -1302,6 +1302,11 @@ const ALIVE_KEY = 'meta:alive'; // lives in the database; missing = new or empti
 const _safetySupported = !!(navigator.storage && navigator.storage.getDirectory);
 const _safetyDirty = new Map(); // file name -> [store, id, deleted]
 let _safetyChain = Promise.resolve(), _safetyTimer = null, _safetyWarned = false;
+let _importing = false; // the safety copy waits so the two don't write at once
+function _markSafetyLater() {
+    clearTimeout(_safetyTimer);
+    _safetyTimer = setTimeout(() => _flushSafety(), 500);
+}
 
 const _safetyDir = () => navigator.storage.getDirectory().then(root => root.getDirectoryHandle(SAFETY_DIR, { create: true }));
 const _dbRequest = req => new Promise((resolve, reject) => {
@@ -1321,6 +1326,74 @@ function _markSafety(store, id, deleted) {
     clearTimeout(_safetyTimer);
     _safetyTimer = setTimeout(_flushSafety, 500);
 }
+// ── File list index ───────────────────────────────────────────────────────────
+// Names and order of each subject's files, without the file data, so a list can be
+// drawn at once. It is only a picture of the database: every list drawn from it is
+// checked against the real records straight after.
+const _fileIndex = new Map(); // subjectId -> [{id,type,name,order,len}]
+const _indexDirty = new Set();
+let _indexTimer = null;
+const _indexEntry = r => ({ id: r.id, type: r.type, name: r.name, order: r.order, len: (r.content || '').length });
+const _listSig = items => items.map(i => `${i.id}|${i.type}|${i.name}|${i.order}|${i.len !== undefined ? i.len : (i.content || '').length}`).join();
+const _byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
+
+function _indexSave(sid) {
+    _indexDirty.add(sid);
+    clearTimeout(_indexTimer);
+    _indexTimer = setTimeout(() => {
+        try {
+            const store = db.transaction('pdfThumbs', 'readwrite').objectStore('pdfThumbs');
+            _indexDirty.forEach(id => {
+                if (_fileIndex.has(id)) store.put({ id: 'list:' + id, items: _fileIndex.get(id) });
+                else store.delete('list:' + id);
+            });
+            _indexDirty.clear();
+        } catch (e) {}
+    }, 200);
+}
+function _indexSet(sid, records) {
+    const items = records.map(_indexEntry).sort(_byOrder);
+    const old = _fileIndex.get(sid);
+    if (old && _listSig(old) === _listSig(items)) return;
+    _fileIndex.set(sid, items);
+    _indexSave(sid);
+}
+function _indexRemoveFile(id) {
+    _fileIndex.forEach((items, sid) => {
+        const i = items.findIndex(x => x.id === id);
+        if (i !== -1) { items.splice(i, 1); _indexSave(sid); }
+    });
+}
+function _indexWrite(store, value, id, deleted) {
+    if (typeof id !== 'number') return;
+    if (store === 'subjects') {
+        if (deleted) _fileIndex.delete(id);
+        else if (!_fileIndex.has(id) && value && value.id === undefined) _fileIndex.set(id, []); // brand new
+        else return;
+        _indexSave(id);
+    } else if (store === 'content') {
+        _indexRemoveFile(id);
+        if (deleted || !value) return;
+        const items = _fileIndex.get(value.subjectId);
+        if (!items) return; // unknown list: it is read in full when first shown
+        items.push(_indexEntry(Object.assign({}, value, { id })));
+        items.sort(_byOrder);
+        _indexSave(value.subjectId);
+    }
+}
+
+// One subject at a time, in quiet moments, for libraries saved before the index existed
+async function _buildFileIndex() {
+    const ids = await _dbRequest(db.transaction('subjects').objectStore('subjects').getAllKeys());
+    for (const sid of ids) {
+        if (_fileIndex.has(sid)) continue;
+        while (_navAnim || _importing || document.hidden) await new Promise(r => setTimeout(r, 500));
+        const records = await _dbRequest(db.transaction('content').objectStore('content').index('subjectId').getAll(IDBKeyRange.only(sid)));
+        _indexSet(sid, records);
+        await new Promise(r => setTimeout(r, 300));
+    }
+}
+
 // Notice every write, wherever in the app it happens
 function _watchWrite(tx, store, id, deleted) {
     tx.addEventListener('complete', () => _markSafety(store, id, deleted));
@@ -1329,8 +1402,14 @@ function _watchWrite(tx, store, id, deleted) {
     const original = IDBObjectStore.prototype[method];
     IDBObjectStore.prototype[method] = function (...args) {
         const req = original.apply(this, args), store = this.name, tx = this.transaction;
-        if (method === 'delete') _watchWrite(tx, store, args[0], true);
-        else req.addEventListener('success', () => _watchWrite(tx, store, req.result, false));
+        if (method === 'delete') {
+            _watchWrite(tx, store, args[0], true);
+            req.addEventListener('success', () => _indexWrite(store, null, args[0], true));
+        } else req.addEventListener('success', () => {
+            _watchWrite(tx, store, req.result, false);
+            // an added record has no id of its own yet
+            _indexWrite(store, method === 'add' ? Object.assign({}, args[0], { id: undefined }) : args[0], req.result, false);
+        });
         return req;
     };
 });
@@ -1340,6 +1419,7 @@ function _watchWrite(tx, store, id, deleted) {
         const os = this.source.objectStore || this.source, id = this.primaryKey;
         const req = original.apply(this, args);
         _watchWrite(os.transaction, os.name, id, method === 'delete');
+        req.addEventListener('success', () => _indexWrite(os.name, args[0], id, method === 'delete'));
         return req;
     };
 });
@@ -1348,13 +1428,17 @@ function _safetyFailed(err) {
     console.warn('Safety copy failed:', err);
     if (_safetyWarned) return;
     _safetyWarned = true;
-    _recordStorageEvent('safety copy could not be saved: ' + (err && err.name));
-    showInfoDialog('Safety Copy Not Saved', 'Your latest change has no safety copy. Your phone storage may be full. Please export a backup.');
+    const name = (err && err.name) || 'Error';
+    const note = text => _recordStorageEvent(`safety copy could not be saved: ${name}: ${(err && err.message || '').slice(0, 80)}${text}`);
+    if (navigator.storage.estimate) navigator.storage.estimate().then(e => note(` (using ${Math.round(e.usage / 1048576)} of ${Math.round(e.quota / 1048576)} MB)`), () => note(''));
+    else note('');
+    showInfoDialog('Safety Copy Not Saved', (name === 'QuotaExceededError' ? 'There is not enough storage space for the safety copy.' : 'The safety copy could not be written (' + name + ').') + ' Keep your backup file.');
 }
 
 function _flushSafety() {
     _safetyChain = _safetyChain.then(async () => {
         if (!db || !_safetySupported || !_safetyDirty.size) return;
+        if (_importing) { _markSafetyLater(); return; }
         const dir = await _safetyDir();
         for (const [name, [store, id, deleted]] of [..._safetyDirty]) {
             _safetyDirty.delete(name);
@@ -1653,19 +1737,23 @@ function _sortByHomeOrder(subjects) {
     return arr;
 }
 
-// Extends the saved Home-screen order with newly-imported subject ids, kept
-// in the same relative sequence they appeared in the import file, appended
-// after whatever is already ordered. Existing subjects' positions are never
-// touched. Used only by "Import All" so a full export→import round-trip keeps
-// subjects in the same order — specific/selected import is unaffected.
-async function _appendNewSubjectsToSavedOrder(newIds) {
-    if (!newIds || !newIds.length) return;
-    const current = _getSavedOrder();
-    if (!current.length) return; // no custom order: natural order already puts new subjects last
-    const all = (await _idbGetAll('subjects')).map(s => s.id);
-    const rest = all.filter(id => current.indexOf(id) === -1 && newIds.indexOf(id) === -1);
-    try { localStorage.setItem('subjectsOrder', JSON.stringify(current.concat(rest, newIds))); } catch(e) {}
+function _setSavedOrder(ids) {
+    try { localStorage.setItem('subjectsOrder', JSON.stringify([...new Set(ids)])); } catch(e) {}
     _invalidateSavedOrderCache();
+}
+
+// After an import: with "Import All" the subjects take exactly the order they have
+// in the backup (anything not in the backup follows). With "Import Specific" the
+// new ones go to the end and the rest stay where they are.
+async function _applyImportedOrder(fileIds, idMap, newIds, wholeBackup) {
+    const all = (await _idbGetAll('subjects')).map(s => s.id);
+    const here = _sortByHomeOrder(all.map(id => ({ id }))).map(s => s.id);
+    const fromFile = fileIds.map(id => idMap.get(id)).filter(id => id !== undefined);
+    if (wholeBackup) _setSavedOrder(fromFile.concat(here));
+    else if (newIds.length) {
+        const added = new Set(newIds); // an old saved order may still mention these ids
+        _setSavedOrder(here.filter(id => !added.has(id)).concat(fromFile.filter(id => added.has(id))));
+    }
 }
 
 // Passive scroll listener helper
@@ -1801,6 +1889,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         _backfillSafety().catch(_safetyFailed);
         await _preloadThumbs();
         loadSubjects();
+        setTimeout(() => _buildFileIndex().catch(err => console.warn('File list index:', err)), 2500);
         loadHomeTitle();
         loadMaterialsTitle();
         _checkShareInbox().catch(err => console.error('Share inbox error:', err))
@@ -2152,6 +2241,7 @@ function _preloadThumbs() {
         tx.objectStore('pdfThumbs').getAll().onsuccess = e => e.target.result.forEach(r => {
             if (typeof r.id === 'number') _pdfThumbCache.set(r.id, r.dataURL);
             else if (r.id.startsWith('copy:')) _thumbCopies.set(r.id.slice('copy:'.length), { sig: r.sig, out: r.dataURL });
+            else if (r.id.startsWith('list:') && Array.isArray(r.items)) _fileIndex.set(Number(r.id.slice('list:'.length)), r.items);
         });
         tx.oncomplete = tx.onabort = resolve;
     });
@@ -2684,21 +2774,56 @@ function _goBackToHomeNow() {
 
 function loadContent() {
     _clearDynamicCache();
-    // Serve from cache if available — no IDB round-trip, no DOM rebuild
-    if (_contentCacheMap[currentSubjectId]) {
-        const items = _contentCacheMap[currentSubjectId];
-        const list = _el('contentItems');
-        const sig = items.map(i => `${i.id}|${i.name}|${i.order}|${(i.content || '').length}`).join();
-        const unchanged = list.dataset.subject === String(currentSubjectId) && list.dataset.sig === sig &&
-            list.querySelectorAll('.content-item-wrapper').length === items.length;
-        list.dataset.sig = sig;
-        if (!unchanged) displayContent(items);
-        return;
-    }
     const sid  = currentSubjectId;
     const list = _el('contentItems');
-    const tx = db.transaction(['content'], 'readonly');
-    const bySubject = tx.objectStore('content').index('subjectId');
+    // Draws the list only if it differs from what is on screen; otherwise the rows
+    // stay and just receive any thumbnails they were still waiting for
+    const show = items => {
+        if (sid !== currentSubjectId) return;
+        const sig = _listSig(items);
+        const same = items.length && list.dataset.subject === String(sid) && list.dataset.sig === sig &&
+            list.querySelectorAll('.content-item-wrapper').length === items.length;
+        if (!same && _navAnim && items.length > FIRST_ROWS) {
+            // only what fits on screen while it slides; the rest as soon as it stops
+            displayContent(items, 0, FIRST_ROWS);
+            list.dataset.sig = '';
+            const drawing = list.dataset.drawing;
+            _navAnim.done.then(() => {
+                if (sid !== currentSubjectId || list.dataset.drawing !== drawing) return;
+                displayContent(items, FIRST_ROWS);
+                list.dataset.sig = sig;
+            });
+            return;
+        }
+        list.dataset.sig = sig;
+        if (!same) { displayContent(items); return; }
+        list.style.display = 'flex';
+        _el('emptyContentState').style.display = 'none';
+        _fillContentThumbs(list, items);
+    };
+    // Serve from cache if available — no IDB round-trip, no DOM rebuild
+    if (_contentCacheMap[sid]) { show(_contentCacheMap[sid]); return; }
+
+    const bySubject = db.transaction(['content'], 'readonly').objectStore('content').index('subjectId');
+    const read = () => {
+        if (sid !== currentSubjectId) return;
+        const store = db.transaction(['content'], 'readonly').objectStore('content').index('subjectId');
+        store.getAll(IDBKeyRange.only(sid)).onsuccess = e => {
+            const items = e.target.result.sort(_byOrder);
+            _contentCacheMap[sid] = items;
+            _indexSet(sid, items);
+            const render = () => show(items);
+            if (_navAnim) _navAnim.done.then(render); else render();
+        };
+    };
+
+    const known = _fileIndex.get(sid);
+    if (known && known.length) {
+        show(known); // names are there before the screen finishes sliding in
+        // reading the file data waits, so it cannot make the animation stutter
+        _afterNav(read);
+        return;
+    }
     if (!list.childElementCount) {
         // The count arrives long before the file data does
         bySubject.count(IDBKeyRange.only(sid)).onsuccess = e => {
@@ -2708,38 +2833,44 @@ function loadContent() {
             list.innerHTML = '<div class="content-skeleton"><div></div><span></span></div>'.repeat(Math.min(e.target.result, 8));
         };
     }
-    bySubject.getAll(IDBKeyRange.only(sid)).onsuccess = e => {
-        const items = e.target.result.sort((a, b) => a.order - b.order);
-        _contentCacheMap[sid] = items;
-        const render = () => { if (sid === currentSubjectId) displayContent(items); };
-        if (_navAnim) _navAnim.done.then(render); else render();
-    };
+    read();
 }
 
-function searchContent() {
-    const el = _el('detailSearchBar');
-    const q  = el ? el.value.toLowerCase() : '';
-    const tx = db.transaction(['content'], 'readonly');
-    tx.objectStore('content').index('subjectId').getAll(IDBKeyRange.only(currentSubjectId)).onsuccess = e => {
-        let items = e.target.result.sort((a, b) => a.order - b.order);
-        if (q) items = items.filter(i => (i.name || '').toLowerCase().includes(q) || (i.content || '').toLowerCase().includes(q));
-        displayContent(items);
-    };
+// Thumbnail for one file: from the saved copy if there is one, from the file otherwise
+function _fillThumb(wrap, item, size) {
+    if (!wrap) return;
+    if (item.type === 'image') {
+        const img = wrap.querySelector('img');
+        if (!img) return;
+        if (item.content) _setDisplayImage(img, 'file' + item.id, item.content, 132, 132);
+        else { const copy = _thumbCopies.get('file' + item.id); if (copy && !img.getAttribute('src')) img.src = copy.out; }
+    } else if (item.type === 'pdf' && !wrap.querySelector('img')) {
+        if (_pdfThumbCache.has(item.id)) _showThumbInstant(wrap, _pdfThumbCache.get(item.id));
+        else if (item.content && !wrap.dataset.rendering) { wrap.dataset.rendering = '1'; attachPdfThumb(wrap, item.content, item.id, size); }
+    }
+}
+function _fillContentThumbs(list, items) {
+    const rows = new Map([...list.querySelectorAll('.content-item-wrapper')].map(r => [r.dataset.id, r]));
+    items.forEach(item => {
+        const row = rows.get(String(item.id));
+        if (row) _fillThumb(row.querySelector('.content-item-thumb'), item, 44);
+    });
 }
 
-function displayContent(items) {
+const FIRST_ROWS = 10; // about one screenful
+function displayContent(items, start = 0, end = items.length) {
     const container = _el('contentItems');
     const empty     = _el('emptyContentState');
     if (!container) return;
     if (!items.length) { container.style.display = 'none'; empty.style.display = 'block'; return; }
     container.style.display = 'flex'; empty.style.display = 'none';
     container.dataset.subject = String(currentSubjectId);
-    container.innerHTML = '';
+    if (!start) { container.innerHTML = ''; container.dataset.drawing = String(Number(container.dataset.drawing || 0) + 1); }
 
     const seenIds = new Set();
     const frag    = document.createDocumentFragment();
 
-    items.forEach((item, idx) => {
+    items.slice(start, end).forEach(item => {
         if (seenIds.has(item.id)) return;
         seenIds.add(item.id);
         const wrapper = document.createElement('div');
@@ -2816,16 +2947,7 @@ function displayContent(items) {
 
         frag.appendChild(wrapper);
         setupContentItemDrag(wrapper, container);
-        // PDF thumbnail injection (deferred to after DOM append)
-        if (item.type === 'pdf' && item.content) {
-            const thumbWrap = wrapper.querySelector(`.pdf-thumb-wrap-${item.id}`);
-            if (thumbWrap) attachPdfThumb(thumbWrap, item.content, item.id, 44);
-        }
-        // Image thumbnail: defer decoding the base64 src until it's about to be visible
-        if (item.type === 'image' && item.content) {
-            const imgEl = wrapper.querySelector('.content-item-thumb img');
-            if (imgEl) _setDisplayImage(imgEl, 'file' + item.id, item.content, 132, 132);
-        }
+        _fillThumb(wrapper.querySelector('.content-item-thumb'), item, 44);
     });
 
     container.appendChild(frag);
@@ -2966,7 +3088,11 @@ async function createShareSubject() {
             tx.oncomplete = () => resolve(req.result);
             tx.onabort = () => reject(tx.error);
         });
-        await _appendNewSubjectsToSavedOrder([id]);
+        // goes to the end of a custom order, even if an old order still mentions this id
+        if (_getSavedOrder().length) {
+            const all = (await _idbGetAll('subjects')).map(x => x.id).filter(x => x !== id);
+            _setSavedOrder(_sortByHomeOrder(all.map(x => ({ id: x }))).map(x => x.id).concat(id));
+        }
         const row = _addShareSubjectRow(Object.assign({ id }, record));
         row.click();
         row.scrollIntoView({ block: 'nearest' });
@@ -4012,7 +4138,58 @@ async function loadMaterials() {
     const mc = _el('materialsContent'), em = _el('emptyMaterials');
     if (!mc || !em) return;
     _materialsLoading = true;
-    mc.innerHTML = ''; mc.appendChild(em); em.style.display = 'none';
+    em.style.display = 'none'; // nothing is "empty" until the database has said so
+    const byTitle = list => list.slice().sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+    const sectionFor = sid => mc.querySelector(`.material-section[data-mat-subject-id="${sid}"]`);
+    const sigOf = (subject, items) => subject.title + '\n' + _listSig(items);
+
+    const buildSection = (subject, materials) => {
+        const section = document.createElement('div');
+        section.className = 'material-section';
+        section.setAttribute('data-mat-subject-id', subject.id);  // used by _applyMaterialsFilter
+        section.dataset.sig = sigOf(subject, materials);
+        section.innerHTML = `<div class="material-section-header"><div class="material-section-title">${escHtml(subject.title)}</div></div><div class="material-list" id="materialList${subject.id}"></div>`;
+        const frag = document.createDocumentFragment();
+        materials.forEach(m => { const el = createMaterialItem(m, subject.title); if (el) frag.appendChild(el); });
+        section.lastElementChild.appendChild(frag);
+        return section;
+    };
+    const placeholders = () => {
+        if (mc.querySelector('.material-section, .content-skeleton')) return;
+        mc.insertAdjacentHTML('beforeend', '<div class="content-skeleton"><div></div><span></span></div>'.repeat(6));
+    };
+    const clearPlaceholders = () => mc.querySelectorAll('.content-skeleton').forEach(el => el.remove());
+
+    // 1. Draw straight away from what is already known, before any database read
+    const known = _subjectsCache && _subjectsCache.length ? byTitle(_subjectsCache) : null;
+    const fromIndex = !!known && known.every(s => _fileIndex.has(s.id));
+    // Adds rows from the index, up to a limit; called again it adds the rest
+    const paint = limit => {
+        let rows = 0;
+        for (const s of known) {
+            const items = _fileIndex.get(s.id) || [];
+            if (!items.length) continue;
+            if (rows >= limit) break;
+            const take = items.slice(0, limit - rows);
+            rows += take.length;
+            let section = sectionFor(s.id);
+            if (!section) { section = buildSection(s, take); mc.appendChild(section); }
+            else {
+                const list = section.lastElementChild;
+                take.slice(Number(section.dataset.drawn)).forEach(m => { const el = createMaterialItem(m, s.title); if (el) list.appendChild(el); });
+            }
+            section.dataset.drawn = take.length;
+            section.dataset.sig = take.length === items.length ? sigOf(s, items) : '';
+        }
+    };
+    if (fromIndex) {
+        mc.innerHTML = ''; mc.appendChild(em);
+        // while the screen is moving, only about one screenful
+        paint(_navAnim && !currentSearchQuery && activeFilterId === null ? FIRST_ROWS : Infinity);
+        buildFilterChips(known);
+        if (!mc.querySelector('.material-section')) placeholders();
+        _applyMaterialsFilter();
+    } else placeholders();
 
     const allSubjects = await new Promise(resolve => {
         const tx = db.transaction(['subjects'], 'readonly');
@@ -4026,79 +4203,80 @@ async function loadMaterials() {
 
     // Always render ALL subjects — filter is applied via show/hide so switching
     // chips never causes a re-fetch or re-render (zero flicker).
-    const toShow = allSubjects.slice().sort((a, b) => (a.title || '').localeCompare(b.title || ''));
-    if (!toShow.length) { _materialsLoading = false; em.style.display = 'block'; em.innerHTML = '<i class="fas fa-folder-open"></i><p>No subjects found</p>'; return; }
+    const toShow = byTitle(allSubjects);
+    const wanted = new Set(toShow.map(s => String(s.id)));
+    mc.querySelectorAll('.material-section').forEach(el => { if (!wanted.has(el.dataset.matSubjectId)) el.remove(); });
 
-    // Fire off one IDB read per subject immediately, all in parallel (so total
-    // fetch time isn't serialized) — but each subject's *section* is built and
-    // appended to the page as soon as that subject's own read resolves, rather
-    // than waiting for every subject (i.e. the whole library) to finish loading
-    // first. With a large library this means the first sections appear right
-    // away instead of the screen staying blank until all 150MB+ has loaded.
-    const materialPromises = toShow.map(subject => new Promise(resolve => {
-        const tx = db.transaction(['content'], 'readonly');
-        const req = tx.objectStore('content').index('subjectId').getAll(IDBKeyRange.only(subject.id));
-        req.onsuccess = e => resolve(e.target.result);
-        req.onerror   = () => resolve([]); // same — never let one failed subject hang the whole page
-    }));
-
-    let totalFound = 0;
-    const seenIds  = new Set();
-
-    for (let si = 0; si < toShow.length; si++) {
-        const subject = toShow[si];
-        let materials = await materialPromises[si];
-        if (token !== _loadMaterialsToken) return;
-        materials = materials.filter(item => { if (seenIds.has(item.id)) return false; seenIds.add(item.id); return true; });
-        materials = materials.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-        if (!materials.length) continue;
-        totalFound += materials.length;
-
-        const section = document.createElement('div');
-        section.className = 'material-section';
-        section.setAttribute('data-mat-subject-id', subject.id);  // used by _applyMaterialsFilter
-        section.style.cssText = 'opacity:0;transform:translateY(6px);transition:opacity 0.18s ease,transform 0.18s ease;';
-        const listId = `materialList${subject.id}`;
-        section.innerHTML = `<div class="material-section-header"><div class="material-section-title">${escHtml(subject.title)}</div></div><div class="material-list" id="${listId}"></div>`;
-        mc.appendChild(section);
-
-        // Use DocumentFragment for list items
-        const list = section.querySelector(`#${listId}`);
-        const listFrag = document.createDocumentFragment();
-        materials.forEach(m => {
-            const el = createMaterialItem(m, subject.title);
-            if (el) listFrag.appendChild(el);
-        });
-        list.appendChild(listFrag);
-        if (currentSearchQuery || activeFilterId !== null) _applyMaterialsFilter();
-
-        requestAnimationFrame(() => { section.style.opacity = '1'; section.style.transform = 'translateY(0)'; });
-
-        // Yield a frame back to the browser between subjects so large libraries
-        // paint progressively and stay responsive, instead of one long
-        // uninterrupted synchronous build-out of every section at once.
-        if (si < toShow.length - 1) await new Promise(r => requestAnimationFrame(r));
+    // 2. Check each subject against the real records, one at a time, once the
+    // screen has stopped moving. Only a section that differs is rebuilt.
+    if (_navAnim) await _navAnim.done;
+    if (token !== _loadMaterialsToken) return;
+    if (fromIndex) {
+        // the rest, a few rows per frame so the screen stays responsive
+        const total = known.reduce((n, s) => n + (_fileIndex.get(s.id) || []).length, 0);
+        for (let limit = 30; mc.querySelectorAll('.material-item').length < total; limit += 30) {
+            await new Promise(r => requestAnimationFrame(r));
+            if (token !== _loadMaterialsToken) return;
+            paint(limit);
+            _applyMaterialsFilter();
+            if (limit >= total) break;
+        }
     }
-
+    let previous = em;
+    for (const subject of toShow) {
+        if (token !== _loadMaterialsToken) return;
+        const materials = await new Promise(resolve => {
+            const req = db.transaction(['content'], 'readonly').objectStore('content').index('subjectId').getAll(IDBKeyRange.only(subject.id));
+            req.onsuccess = e => resolve(e.target.result);
+            req.onerror   = () => resolve(null); // never let one failed subject hang the whole page
+        });
+        if (token !== _loadMaterialsToken) return;
+        let section = sectionFor(subject.id);
+        if (materials) {
+            materials.sort(_byOrder);
+            _indexSet(subject.id, materials);
+            if (!materials.length) { if (section) section.remove(); continue; }
+            if (section && section.dataset.sig === sigOf(subject, materials)) {
+                const rows = new Map([...section.querySelectorAll('.material-item')].map(r => [r.dataset.id, r]));
+                materials.forEach(m => {
+                    const row = rows.get(String(m.id));
+                    if (row) _fillThumb(row.querySelector('.mat-pdf-thumb, .mat-img-thumb'), m, 40);
+                });
+            } else {
+                const fresh = buildSection(subject, materials);
+                clearPlaceholders();
+                if (section) section.replaceWith(fresh); else previous.after(fresh);
+                section = fresh;
+                _applyMaterialsFilter();
+                // let the browser paint between subjects
+                await new Promise(r => requestAnimationFrame(r));
+            }
+        }
+        if (section) previous = section;
+    }
+    if (token !== _loadMaterialsToken) return;
+    clearPlaceholders();
     _materialsLoading = false;
-    if (!totalFound && allSubjects.length === 0) {
+    const total = mc.querySelectorAll('.material-item').length;
+    if (!allSubjects.length) {
         const wEl = document.querySelector('.materials-filter-chips-wrapper');
         if (wEl) wEl.style.display = 'none';
     }
     // Apply current filter (show/hide sections) — covers the case where a filter
     // was already active when a data-change reload fires.
     _applyMaterialsFilter();
+    if (!allSubjects.length) { em.style.display = 'block'; em.innerHTML = '<i class="fas fa-folder-open"></i><p>No subjects yet</p>'; }
     // Re-apply select-active class if select mode was active during this re-render
-    if (_matSelectMode && mc) mc.classList.add('mat-select-active');
+    if (_matSelectMode) mc.classList.add('mat-select-active');
     // Only skip future reloads if we actually rendered content.
     // If empty, always reload on next visit so newly added content appears immediately.
-    if (totalFound > 0) _materialsRendered = true;
+    if (total > 0) _materialsRendered = true;
 }
-
 function createMaterialItem(item, subjectTitle) {
     if (item.type === 'text') return null;
     const div = document.createElement('div');
     div.className = 'material-item';
+    div.dataset.id = item.id;
     div.dataset.name = (item.name || '').toLowerCase(); // used by search
     // If this item is already in the selection set, mark it immediately — no async wait
     if (_matSelectMode && _matSelectedIds.has(item.id)) div.classList.add('mat-item-checked');
@@ -4127,7 +4305,7 @@ function createMaterialItem(item, subjectTitle) {
             <button class="edit-panel-btn" onclick="closeMatEditPanel(${item.id});openCopyMaterialModalById(${item.id});"><i class="fas fa-copy"></i> Copy</button>
             <button class="edit-panel-btn" onclick="closeMatEditPanel(${item.id});openMoveMaterialModal(${item.id});"><i class="fas fa-arrow-right"></i> Move</button>
         </div>`;
-    if (item.type === 'image' && item.content) {
+    if (item.type === 'image') {
         const thumb = div.querySelector('.mat-img-thumb');
         if (thumb) {
             const img = document.createElement('img');
@@ -4135,17 +4313,11 @@ function createMaterialItem(item, subjectTitle) {
             img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity 0.18s ease;';
             img.onload  = function() { this.style.opacity = '1'; };
             img.onerror = function() { thumb.style.background = '#e8f5e9'; this.style.display = 'none'; };
-            _setDisplayImage(img, 'file' + item.id, item.content, 132, 132);
             thumb.appendChild(img);
+            _fillThumb(thumb, item, 40);
         }
     }
-    if (item.type === 'pdf' && item.content) {
-        const thumbWrap = div.querySelector('.mat-pdf-thumb');
-        if (thumbWrap) {
-            thumbWrap.classList.remove('loading');
-            attachPdfThumb(thumbWrap, item.content, item.id, 40);
-        }
-    }
+    if (item.type === 'pdf') _fillThumb(div.querySelector('.mat-pdf-thumb'), item, 40);
     return div;
 }
 
@@ -4699,7 +4871,7 @@ function _materialsTabHandlerNow() {
     }
     // First visit or stale data: clear search state then do a full load
     _resetMaterialsSearch();
-    _afterNav(loadMaterials);
+    loadMaterials();
 }
 function clearMaterialsSearch() {
     const bar = _el('materialsSearch'), btn = _el('materialsSearchClearBtn');
@@ -4827,11 +4999,20 @@ async function exportAllData() {
         // getAll() alone returns DB/creation order, not the custom drag-and-drop
         // arrangement, so re-sort to match what's actually shown before saving.
         const subjects = _sortByHomeOrder(subjectsRaw);
-        _triggerDownload({ subjects, content }, 'backup');
+        _triggerDownload({ subjectOrder: subjects.map(s => s.id), subjects, content }, 'backup');
     } catch (err) {
         console.error('Export failed:', err);
         alert('Export failed: ' + (err.message || err));
     }
+}
+
+// Subject ids in the order the backup was exported in. Backups made before the
+// order was written separately list their subjects in that order already.
+function _backupOrder(payload) {
+    const ids = payload.subjects.map(s => s.id);
+    if (!Array.isArray(payload.subjectOrder)) return ids;
+    const listed = payload.subjectOrder.filter(id => ids.includes(id));
+    return listed.concat(ids.filter(id => !listed.includes(id)));
 }
 
 // ── Export SPECIFIC subjects — modal flow ─────────────────────────────────────
@@ -4932,40 +5113,61 @@ async function _mergeIntoDb(incomingSubjects, incomingContent) {
     const base = t => norm(t).replace(/ \(\d+\)$/, '');
     const titleMap = new Map(existingSubjects.map(s => [norm(s.title), s.id]));
     const newIds = [];
+    const idMap = new Map(); // id in the backup -> id in this database
 
-    await new Promise((resolve, reject) => {
-        const tx = db.transaction(['subjects', 'content'], 'readwrite'); // all or nothing
-        const subjects = tx.objectStore('subjects'), content = tx.objectStore('content');
-        tx.oncomplete = resolve;
+    // One record per transaction: a backup of hundreds of MB written as a single
+    // transaction puts great strain on the browser's database. If this stops part
+    // way, importing the same file again adds only what is missing.
+    const add = (store, record) => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readwrite');
+        const req = tx.objectStore(store).add(record);
+        tx.oncomplete = () => resolve(req.result);
         tx.onabort = () => reject(tx.error || new Error('Import could not be saved (storage full?)'));
-
-        const addContent = (c, subjectId, name) => {
-            const record = { ...c, subjectId, name };
-            delete record.id; // let the database pick one, so old thumbnails are never reused
-            content.add(record);
-        };
-        incomingSubjects.forEach(s => {
+    });
+    const mb = list => Math.round(list.reduce((n, c) => n + (c.content || '').length, 0) / 1048576);
+    const largest = incomingContent.reduce((n, c) => Math.max(n, (c.content || '').length), 0);
+    _recordStorageEvent(`import started: ${incomingContent.length} files, ${mb(incomingContent)} MB, largest ${Math.round(largest / 1048576)} MB`);
+    let written = 0;
+    const addContent = async (item, subjectId, name) => {
+        const record = { ...item, subjectId, name };
+        delete record.id; // let the database pick one, so old thumbnails are never reused
+        await add('content', record);
+        written++;
+    };
+    _importing = true;
+    try {
+        for (const s of incomingSubjects) {
             const items = incomingContent.filter(c => c.subjectId === s.id);
             const existingId = titleMap.get(norm(s.title));
             if (existingId === undefined) {
                 const record = { ...s }; delete record.id;
-                const req = subjects.add(record);
-                req.onsuccess = () => { newIds.push(req.result); items.forEach(c => addContent(c, req.result, c.name)); };
-                return;
+                const id = await add('subjects', record);
+                newIds.push(id);
+                idMap.set(s.id, id);
+                for (const item of items) await addContent(item, id, item.name);
+                continue;
             }
+            idMap.set(s.id, existingId);
             const have = existingContent.filter(c => c.subjectId === existingId);
             const names = new Set(have.map(c => norm(c.name)));
-            items.forEach(c => {
-                if (have.some(h => h.content === c.content && base(h.name) === base(c.name))) return; // already there
-                let name = c.name || 'Untitled', n = 2;
-                while (names.has(norm(name))) name = (c.name || 'Untitled') + ' (' + n++ + ')';
-                names.add(norm(name)); have.push({ name, content: c.content });
-                addContent(c, existingId, name);
-            });
-        });
-    });
+            for (const item of items) {
+                if (have.some(x => x.content === item.content && base(x.name) === base(item.name))) continue; // already there
+                let name = item.name || 'Untitled', n = 2;
+                while (names.has(norm(name))) name = (item.name || 'Untitled') + ' (' + n++ + ')';
+                names.add(norm(name)); have.push({ name, content: item.content });
+                await addContent(item, existingId, name);
+            }
+        }
+        _recordStorageEvent(`import finished: ${written} files written`);
+    } catch (err) {
+        _recordStorageEvent(`import stopped after ${written} files: ${err && err.name}`);
+        throw new Error(`Import stopped after ${written} file(s). Import the same backup again to add the rest. (${err && err.name})`);
+    } finally {
+        _importing = false;
+        _markSafetyLater();
+    }
 
-    return { added: newIds.length, skipped: incomingSubjects.length - newIds.length, newIds };
+    return { added: newIds.length, skipped: incomingSubjects.length - newIds.length, newIds, idMap };
 }
 
 // ── Unified import entry point ────────────────────────────────────────────────
@@ -5034,9 +5236,9 @@ function importChoiceAll() {
         'Merge & Import',
         async () => {
             try {
-                const { added, skipped, newIds } = await _mergeIntoDb(payload.subjects, payload.content);
-                // Preserve the order subjects were in the backup (only for "Import All")
-                await _appendNewSubjectsToSavedOrder(newIds);
+                const { added, skipped, newIds, idMap } = await _mergeIntoDb(payload.subjects, payload.content);
+                // Same order as the exported library
+                await _applyImportedOrder(_backupOrder(payload), idMap, newIds, true);
                 _refreshAfterImport(newIds);
                 setTimeout(() => {
                     showInfoDialog('Import Complete', `✓ ${added} new subject(s) added.` + (skipped ? `\n– ${skipped} already existed; only files they were missing were added.` : ''));
@@ -5127,7 +5329,8 @@ async function confirmImportSelected() {
     const selContent  = payload.content.filter(c => ids.has(c.subjectId));
 
     try {
-        const { added, skipped, newIds } = await _mergeIntoDb(selSubjects, selContent);
+        const { added, skipped, newIds, idMap } = await _mergeIntoDb(selSubjects, selContent);
+        await _applyImportedOrder(selSubjects.map(s => s.id), idMap, newIds, false);
         _refreshAfterImport(newIds);
         setTimeout(() => {
             showInfoDialog('Import Complete', `✓ ${added} new subject(s) added.` + (skipped ? `\n– ${skipped} already existed; only files they were missing were added.` : ''));
