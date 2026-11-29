@@ -15,12 +15,6 @@
     add('Subjects in saved order list: ' + order.length);
     let health = {}; try { health = JSON.parse(localStorage.getItem('smHealth')) || {}; } catch (e) {}
     add('Recorded problems:' + ((health.log || []).map(l => '\n  ' + l).join('') || ' none'));
-    try {
-      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('sm-safety');
-      let s = 0, f = 0;
-      for await (const n of dir.keys()) { if (n.startsWith('subjects-')) s++; if (n.startsWith('content-')) f++; }
-      add('Safety copy: ' + s + ' subjects, ' + f + ' files');
-    } catch (e) { add('Safety copy: none'); }
     add('Notifications: ' + (window.Notification ? Notification.permission : 'unsupported'));
     const dbs = await indexedDB.databases();
     add('Databases: ' + (dbs.map(d => d.name + ' (v' + d.version + ')').join(', ') || 'none'));

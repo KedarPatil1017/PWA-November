@@ -1290,225 +1290,36 @@ function _recordStorageEvent(what) {
     _writeHealth({ log: log.slice(-20) });
 }
 
-// ── Safety copy ──────────────────────────────────────────────────────────────
-// Every subject and file is mirrored into the app's private file storage (OPFS),
-// which is separate from both the database and the offline caches. If the
-// database comes back new or emptied, the copy is restored automatically.
-// Only deletes made by the app remove anything from the copy.
-const SAFETY_DIR = 'sm-safety';
-const SAFETY_FILE = /^(subjects|content)-(\d+)\.json$/;
-const ALIVE_KEY = 'meta:alive'; // lives in the database; missing = new or emptied
-const _safetySupported = !!(navigator.storage && navigator.storage.getDirectory);
-const _safetyDirty = new Map(); // file name -> [store, id, deleted]
-let _safetyChain = Promise.resolve(), _safetyTimer = null, _safetyWarned = false;
-let _importing = false; // the safety copy waits so the two don't write at once
-function _markSafetyLater() {
-    clearTimeout(_safetyTimer);
-    _safetyTimer = setTimeout(() => _flushSafety(), 500);
-}
-
-const _safetyDir = () => navigator.storage.getDirectory().then(root => root.getDirectoryHandle(SAFETY_DIR, { create: true }));
+// The database is used the way the last version that never lost data used it: no
+// second copy of the data, no hooks on its writes, no background reading of files.
 const _dbRequest = req => new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
 });
-const _dbWrite = (store, record) => new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readwrite');
-    tx.objectStore(store).put(record);
-    tx.oncomplete = resolve;
-    tx.onabort = () => reject(tx.error);
-});
 
-function _markSafety(store, id, deleted) {
-    if ((store !== 'subjects' && store !== 'content') || typeof id !== 'number') return;
-    // Files are not copied: a second copy of a large library can fill the phone,
-    // and writes failing for lack of room put the database itself at risk.
-    if (store === 'content' && !deleted) return;
-    _safetyDirty.set(`${store}-${id}.json`, [store, id, deleted]);
-    clearTimeout(_safetyTimer);
-    _safetyTimer = setTimeout(_flushSafety, 500);
-}
 // ── File list index ───────────────────────────────────────────────────────────
 // Names and order of each subject's files, without the file data, so a list can be
-// drawn at once. It is only a picture of the database: every list drawn from it is
-// checked against the real records straight after.
+// drawn at once. Kept in localStorage, never in the database, and thrown away on
+// any change; every list drawn from it is checked against the real records.
+const FILE_LIST_KEY = 'smFileList';
 const _fileIndex = new Map(); // subjectId -> [{id,type,name,order,len}]
-const _indexDirty = new Set();
-let _indexTimer = null;
+try { Object.entries(JSON.parse(localStorage.getItem(FILE_LIST_KEY)) || {}).forEach(([sid, items]) => _fileIndex.set(Number(sid), items)); } catch (e) {}
 const _indexEntry = r => ({ id: r.id, type: r.type, name: r.name, order: r.order, len: (r.content || '').length });
 const _listSig = items => items.map(i => `${i.id}|${i.type}|${i.name}|${i.order}|${i.len !== undefined ? i.len : (i.content || '').length}`).join();
 const _byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
-
-function _indexSave(sid) {
-    _indexDirty.add(sid);
-    clearTimeout(_indexTimer);
-    _indexTimer = setTimeout(() => {
-        try {
-            const store = db.transaction('pdfThumbs', 'readwrite').objectStore('pdfThumbs');
-            _indexDirty.forEach(id => {
-                if (_fileIndex.has(id)) store.put({ id: 'list:' + id, items: _fileIndex.get(id) });
-                else store.delete('list:' + id);
-            });
-            _indexDirty.clear();
-        } catch (e) {}
-    }, 200);
+function _indexSave() {
+    try { localStorage.setItem(FILE_LIST_KEY, JSON.stringify(Object.fromEntries(_fileIndex))); } catch (e) {}
 }
 function _indexSet(sid, records) {
     const items = records.map(_indexEntry).sort(_byOrder);
     const old = _fileIndex.get(sid);
     if (old && _listSig(old) === _listSig(items)) return;
     _fileIndex.set(sid, items);
-    _indexSave(sid);
+    _indexSave();
 }
-function _indexRemoveFile(id) {
-    _fileIndex.forEach((items, sid) => {
-        const i = items.findIndex(x => x.id === id);
-        if (i !== -1) { items.splice(i, 1); _indexSave(sid); }
-    });
-}
-function _indexWrite(store, value, id, deleted) {
-    if (typeof id !== 'number') return;
-    if (store === 'subjects') {
-        if (deleted) _fileIndex.delete(id);
-        else if (!_fileIndex.has(id) && value && value.id === undefined) _fileIndex.set(id, []); // brand new
-        else return;
-        _indexSave(id);
-    } else if (store === 'content') {
-        _indexRemoveFile(id);
-        if (deleted || !value) return;
-        const items = _fileIndex.get(value.subjectId);
-        if (!items) return; // unknown list: it is read in full when first shown
-        items.push(_indexEntry(Object.assign({}, value, { id })));
-        items.sort(_byOrder);
-        _indexSave(value.subjectId);
-    }
-}
-
-// One subject at a time, in quiet moments, for libraries saved before the index existed
-async function _buildFileIndex() {
-    const ids = await _dbRequest(db.transaction('subjects').objectStore('subjects').getAllKeys());
-    for (const sid of ids) {
-        if (_fileIndex.has(sid)) continue;
-        while (_navAnim || _importing || document.hidden) await new Promise(r => setTimeout(r, 500));
-        const records = await _dbRequest(db.transaction('content').objectStore('content').index('subjectId').getAll(IDBKeyRange.only(sid)));
-        _indexSet(sid, records);
-        await new Promise(r => setTimeout(r, 300));
-    }
-}
-
-// Notice every write, wherever in the app it happens
-function _watchWrite(tx, store, id, deleted) {
-    tx.addEventListener('complete', () => _markSafety(store, id, deleted));
-}
-['add', 'put', 'delete'].forEach(method => {
-    const original = IDBObjectStore.prototype[method];
-    IDBObjectStore.prototype[method] = function (...args) {
-        const req = original.apply(this, args), store = this.name, tx = this.transaction;
-        if (method === 'delete') {
-            _watchWrite(tx, store, args[0], true);
-            req.addEventListener('success', () => _indexWrite(store, null, args[0], true));
-        } else req.addEventListener('success', () => {
-            _watchWrite(tx, store, req.result, false);
-            // an added record has no id of its own yet
-            _indexWrite(store, method === 'add' ? Object.assign({}, args[0], { id: undefined }) : args[0], req.result, false);
-        });
-        return req;
-    };
-});
-['update', 'delete'].forEach(method => {
-    const original = IDBCursor.prototype[method];
-    IDBCursor.prototype[method] = function (...args) {
-        const os = this.source.objectStore || this.source, id = this.primaryKey;
-        const req = original.apply(this, args);
-        _watchWrite(os.transaction, os.name, id, method === 'delete');
-        req.addEventListener('success', () => _indexWrite(os.name, args[0], id, method === 'delete'));
-        return req;
-    };
-});
-
-function _safetyFailed(err) {
-    console.warn('Safety copy failed:', err);
-    if (_safetyWarned) return;
-    _safetyWarned = true;
-    const name = (err && err.name) || 'Error';
-    const note = text => _recordStorageEvent(`safety copy could not be saved: ${name}: ${(err && err.message || '').slice(0, 80)}${text}`);
-    if (navigator.storage.estimate) navigator.storage.estimate().then(e => note(` (using ${Math.round(e.usage / 1048576)} of ${Math.round(e.quota / 1048576)} MB)`), () => note(''));
-    else note('');
-    showInfoDialog('Safety Copy Not Saved', (name === 'QuotaExceededError' ? 'There is not enough storage space for the safety copy.' : 'The safety copy could not be written (' + name + ').') + ' Keep your backup file.');
-}
-
-function _flushSafety() {
-    _safetyChain = _safetyChain.then(async () => {
-        if (!db || !_safetySupported || !_safetyDirty.size) return;
-        if (_importing) { _markSafetyLater(); return; }
-        const dir = await _safetyDir();
-        for (const [name, [store, id, deleted]] of [..._safetyDirty]) {
-            _safetyDirty.delete(name);
-            if (deleted) {
-                await dir.removeEntry(name).catch(err => { if (err.name !== 'NotFoundError') throw err; });
-                continue;
-            }
-            const record = await _dbRequest(db.transaction(store).objectStore(store).get(id));
-            if (!record) continue;
-            const writable = await (await dir.getFileHandle(name, { create: true })).createWritable();
-            await writable.write(JSON.stringify(record));
-            await writable.close(); // the old version is replaced only now
-        }
-    }).catch(_safetyFailed);
-    return _safetyChain;
-}
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') _flushSafety(); });
-
-async function _safetyNames() {
-    const names = [];
-    for await (const name of (await _safetyDir()).keys()) if (SAFETY_FILE.test(name)) names.push(name);
-    return names.sort((a, b) => b.localeCompare(a)); // subjects before content
-}
-
-// Brings back whatever a new or emptied database is missing. The marker is set
-// only after everything succeeded, so an interrupted restore runs again.
-async function _restoreIfWiped() {
-    const restored = { subjects: 0, content: 0 };
-    if (await _dbRequest(db.transaction('pdfThumbs').objectStore('pdfThumbs').getKey(ALIVE_KEY))) return restored;
-    if (_safetySupported) {
-        const dir = await _safetyDir();
-        for (const name of await _safetyNames()) { // one at a time: files can be large
-            const [, store, id] = SAFETY_FILE.exec(name);
-            if (await _dbRequest(db.transaction(store).objectStore(store).getKey(Number(id)))) continue;
-            let record;
-            try { record = JSON.parse(await (await (await dir.getFileHandle(name)).getFile()).text()); }
-            catch (e) { _recordStorageEvent('unreadable safety file: ' + name); continue; }
-            await _dbWrite(store, record);
-            restored[store]++;
-        }
-    }
-    await _dbWrite('pdfThumbs', { id: ALIVE_KEY });
-    return restored;
-}
-
-// Copies anything not yet in the safety copy
-async function _backfillSafety() {
-    if (!_safetySupported) return;
-    const dir = await _safetyDir();
-    const have = new Set();
-    for (const name of await _safetyNames()) {
-        if ((await (await dir.getFileHandle(name)).getFile()).size) have.add(name);
-    }
-    const ids = await _dbRequest(db.transaction('subjects').objectStore('subjects').getAllKeys());
-    ids.forEach(id => { if (!have.has(`subjects-${id}.json`)) _markSafety('subjects', id, false); });
-}
-
-// Frees the space taken by file copies made by earlier versions. A copy is removed
-// only when the same file is confirmed to be in the database.
-async function _dropFileCopies() {
-    if (!_safetySupported) return;
-    const dir = await _safetyDir();
-    for (const name of await _safetyNames()) {
-        const [, store, id] = SAFETY_FILE.exec(name);
-        if (store !== 'content') continue;
-        if (await _dbRequest(db.transaction('content').objectStore('content').getKey(Number(id))) === undefined) continue;
-        await dir.removeEntry(name).catch(() => {});
-    }
+function _indexForget(sid) {
+    if (sid === undefined) _fileIndex.clear(); else if (!_fileIndex.delete(sid)) return;
+    _indexSave();
 }
 
 const openDB = () => new Promise((resolve, reject) => {
@@ -1518,7 +1329,7 @@ const openDB = () => new Promise((resolve, reject) => {
         db = req.result;
         db.addEventListener('versionchange', ev => _recordStorageEvent(ev.newVersion === null ? 'database deleted by another page' : 'database changed by another page'));
         db.addEventListener('close', () => {
-            // The browser dropped the database while the app was open: restart so it restores
+            // The browser dropped the database while the app was open: reconnect by restarting
             _recordStorageEvent('browser closed the database unexpectedly');
             if (!sessionStorage.getItem('smReloaded')) { sessionStorage.setItem('smReloaded', '1'); location.reload(); }
         });
@@ -1562,13 +1373,13 @@ let longPressTimer        = null;
 // Lets materialsTabHandler skip a full reload on repeated tab taps.
 let _materialsRendered    = false;
 // Call after any data mutation so the next tab switch re-renders.
-function _invalidateMaterials() { _materialsRendered = false; }
+function _invalidateMaterials() { _materialsRendered = false; _indexForget(); }
 
 // Per-subject content cache: subjectId → DocumentFragment clone of rendered content
 // Prevents re-fetching IDB and rebuilding DOM every time a subject folder is re-opened.
 // Only invalidated when new material is added/deleted/renamed/replaced for that subject.
 var _contentCacheMap = {};
-function _invalidateSubjectContent(subjectId) { if (subjectId != null) delete _contentCacheMap[subjectId]; }
+function _invalidateSubjectContent(subjectId) { if (subjectId != null) { delete _contentCacheMap[subjectId]; _indexForget(subjectId); } }
 function _invalidateAllSubjectContent() { _contentCacheMap = {}; }
 
 // ── Cached DOM references (set once after DOMContentLoaded) ───────────────────
@@ -1847,24 +1658,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
 
         await openDB();
-        try {
-            const restored = await _restoreIfWiped();
-            if (restored.subjects || restored.content) {
-                _recordStorageEvent(`restored ${restored.subjects} subject(s) and ${restored.content} file(s) from the safety copy; database ${_dbWasCreated ? 'had been removed' : 'still existed'}`);
-                showInfoDialog('Data Restored', restored.content
-                    ? `${restored.subjects} subject(s) and ${restored.content} file(s) had disappeared and were restored automatically.`
-                    : `${restored.subjects} subject(s) had disappeared and were restored. Their files were not: use Import Data with your latest backup.`);
-            }
-        } catch (err) {
-            _recordStorageEvent('restore failed: ' + (err && err.name));
-            showInfoDialog('Restore Failed', 'Your data could not be restored this time. Do not clear anything; close and reopen the app.');
-        }
-        // free the old copies first (this also runs if a restore failed for lack of room)
-        await _dropFileCopies().catch(err => console.warn('Old file copies:', err));
-        _backfillSafety().catch(_safetyFailed);
         await _preloadThumbs();
         loadSubjects();
-        setTimeout(() => _buildFileIndex().catch(err => console.warn('File list index:', err)), 2500);
         loadHomeTitle();
         loadMaterialsTitle();
         _checkShareInbox().catch(err => console.error('Share inbox error:', err));
@@ -2172,8 +1967,7 @@ function _setDisplayImage(imgEl, key, src, w, h) {
     const hit = _thumbCopies.get(key);
     if (hit && hit.sig === sig) { imgEl.src = hit.out; return; }
     if (!/^data:image\/(?!svg|gif)/i.test(src)) { imgEl.src = src; return; }
-    // Saved copy from an earlier visit? Then the full image never needs decoding.
-    const storeKey = 'copy:' + key;
+    // The copy lives in memory only; nothing extra is written to the database.
     const show = out => { _thumbCopies.set(key, { sig, out }); if (imgEl._wantedSrc === src) imgEl.src = out; };
     const make = () => { _thumbQueue = _thumbQueue.then(() => new Promise(done => {
         const full = new Image();
@@ -2186,7 +1980,6 @@ function _setDisplayImage(imgEl, key, src, w, h) {
                     c.width = Math.round(full.naturalWidth * k); c.height = Math.round(full.naturalHeight * k);
                     c.getContext('2d').drawImage(full, 0, 0, c.width, c.height);
                     out = c.toDataURL('image/webp', 0.85);
-                    db.transaction('pdfThumbs', 'readwrite').objectStore('pdfThumbs').put({ id: storeKey, sig, dataURL: out });
                 }
             } catch (e) {}
             show(out);
@@ -2195,11 +1988,7 @@ function _setDisplayImage(imgEl, key, src, w, h) {
         full.onerror = () => { imgEl.src = src; done(); };
         full.src = src;
     })); };
-    try {
-        const req = db.transaction('pdfThumbs', 'readonly').objectStore('pdfThumbs').get(storeKey);
-        req.onsuccess = () => { const r = req.result; if (r && r.sig === sig) show(r.dataURL); else make(); };
-        req.onerror = make;
-    } catch (e) { make(); }
+    make();
 }
 function _setCardImage(imgEl, subject) {
     const full = subject.image || defaultImg();
@@ -2208,14 +1997,12 @@ function _setCardImage(imgEl, subject) {
     _setDisplayImage(imgEl, 'subject' + subject.id, full, 600, 400);
 }
 
-// Read every saved thumbnail (image copies and PDF pages) in one go at startup
+// Read every saved PDF thumbnail in one go at startup
 function _preloadThumbs() {
     return new Promise(resolve => {
         const tx = db.transaction('pdfThumbs', 'readonly');
         tx.objectStore('pdfThumbs').getAll().onsuccess = e => e.target.result.forEach(r => {
             if (typeof r.id === 'number') _pdfThumbCache.set(r.id, r.dataURL);
-            else if (r.id.startsWith('copy:')) _thumbCopies.set(r.id.slice('copy:'.length), { sig: r.sig, out: r.dataURL });
-            else if (r.id.startsWith('list:') && Array.isArray(r.items)) _fileIndex.set(Number(r.id.slice('list:'.length)), r.items);
         });
         tx.oncomplete = tx.onabort = resolve;
     });
@@ -4903,6 +4690,7 @@ function _idbPutAll(storeName, records) {
         records.forEach(r => store.put(r));
         tx.oncomplete = resolve;
         tx.onerror    = () => reject(tx.error);
+        tx.onabort    = () => reject(tx.error || new Error('Could not be saved. Check that your phone has free storage.'));
     });
 }
 function _triggerDownload(payload, suffix) {
@@ -5086,62 +4874,42 @@ async function _mergeIntoDb(incomingSubjects, incomingContent) {
     const norm = t => String(t || '').trim().toLowerCase();
     const base = t => norm(t).replace(/ \(\d+\)$/, '');
     const titleMap = new Map(existingSubjects.map(s => [norm(s.title), s.id]));
-    const newIds = [];
+    let nextSubjectId = existingSubjects.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+    let nextContentId = existingContent.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+    const subjectsToWrite = [], contentToWrite = [];
     const idMap = new Map(); // id in the backup -> id in this database
 
-    // One record per transaction: a backup of hundreds of MB written as a single
-    // transaction puts great strain on the browser's database. If this stops part
-    // way, importing the same file again adds only what is missing.
-    const add = (store, record) => new Promise((resolve, reject) => {
-        const tx = db.transaction(store, 'readwrite');
-        const req = tx.objectStore(store).add(record);
-        tx.oncomplete = () => resolve(req.result);
-        tx.onabort = () => reject(tx.error || new Error('Import could not be saved (storage full?)'));
-    });
-    const mb = list => Math.round(list.reduce((n, c) => n + (c.content || '').length, 0) / 1048576);
-    const largest = incomingContent.reduce((n, c) => Math.max(n, (c.content || '').length), 0);
-    _recordStorageEvent(`import started: ${incomingContent.length} files, ${mb(incomingContent)} MB, largest ${Math.round(largest / 1048576)} MB`);
-    let written = 0;
-    const addContent = async (item, subjectId, name) => {
-        const record = { ...item, subjectId, name };
-        delete record.id; // let the database pick one, so old thumbnails are never reused
-        await add('content', record);
-        written++;
-    };
-    _importing = true;
-    try {
-        for (const s of incomingSubjects) {
-            const items = incomingContent.filter(c => c.subjectId === s.id);
-            const existingId = titleMap.get(norm(s.title));
-            if (existingId === undefined) {
-                const record = { ...s }; delete record.id;
-                const id = await add('subjects', record);
-                newIds.push(id);
-                idMap.set(s.id, id);
-                for (const item of items) await addContent(item, id, item.name);
-                continue;
-            }
-            idMap.set(s.id, existingId);
-            const have = existingContent.filter(c => c.subjectId === existingId);
-            const names = new Set(have.map(c => norm(c.name)));
-            for (const item of items) {
-                if (have.some(x => x.content === item.content && base(x.name) === base(item.name))) continue; // already there
-                let name = item.name || 'Untitled', n = 2;
-                while (names.has(norm(name))) name = (item.name || 'Untitled') + ' (' + n++ + ')';
-                names.add(norm(name)); have.push({ name, content: item.content });
-                await addContent(item, existingId, name);
-            }
+    for (const s of incomingSubjects) {
+        const items = incomingContent.filter(c => c.subjectId === s.id);
+        const existingId = titleMap.get(norm(s.title));
+        if (existingId === undefined) {
+            const id = nextSubjectId++;
+            idMap.set(s.id, id);
+            subjectsToWrite.push({ ...s, id });
+            items.forEach(c => contentToWrite.push({ ...c, id: nextContentId++, subjectId: id }));
+            continue;
         }
-        _recordStorageEvent(`import finished: ${written} files written`);
-    } catch (err) {
-        _recordStorageEvent(`import stopped after ${written} files: ${err && err.name}`);
-        throw new Error(`Import stopped after ${written} file(s). Check that your phone has free storage, then import the same backup again to add the rest. (${err && err.name})`);
-    } finally {
-        _importing = false;
-        _markSafetyLater();
+        idMap.set(s.id, existingId);
+        const have = existingContent.filter(c => c.subjectId === existingId);
+        const names = new Set(have.map(c => norm(c.name)));
+        for (const item of items) {
+            if (have.some(x => x.content === item.content && base(x.name) === base(item.name))) continue; // already there
+            let name = item.name || 'Untitled', n = 2;
+            while (names.has(norm(name))) name = (item.name || 'Untitled') + ' (' + n++ + ')';
+            names.add(norm(name)); have.push({ name, content: item.content });
+            contentToWrite.push({ ...item, id: nextContentId++, subjectId: existingId, name });
+        }
     }
 
-    return { added: newIds.length, skipped: incomingSubjects.length - newIds.length, newIds, idMap };
+    // Written as the older app wrote it: all subjects together, then all files together.
+    // Sizes are noted in localStorage, so a failure can be traced afterwards.
+    const mb = Math.round(contentToWrite.reduce((n, c) => n + (c.content || '').length, 0) / 1048576);
+    _recordStorageEvent(`import started: ${contentToWrite.length} files, ${mb} MB`);
+    await _idbPutAll('subjects', subjectsToWrite);
+    await _idbPutAll('content',  contentToWrite);
+    _recordStorageEvent(`import finished: ${contentToWrite.length} files written`);
+
+    return { added: subjectsToWrite.length, skipped: incomingSubjects.length - subjectsToWrite.length, newIds: subjectsToWrite.map(s => s.id), idMap };
 }
 
 // ── Unified import entry point ────────────────────────────────────────────────
