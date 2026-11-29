@@ -196,6 +196,9 @@
         /* ── Subject Card ── */
         .subject-card { background:var(--bg-card); border-radius:14px; overflow:hidden; cursor:pointer; transition:transform 0.12s ease-out, opacity 0.15s ease; position:relative; user-select:none; -webkit-user-select:none; contain:layout style; isolation:isolate; }
         .subjects-grid { transition:opacity 0.08s ease; }
+        #launchSkeleton { display:grid; grid-template-columns:repeat(2,1fr); gap:12px; animation:launchPulse 1.2s ease-in-out infinite alternate; }
+        #launchSkeleton div { height:192px; border-radius:14px; background:linear-gradient(#262628 130px, var(--bg-card) 130px); }
+        @keyframes launchPulse { from{opacity:1} to{opacity:0.5} }
         .subject-card:active { transform:scale3d(0.97,0.97,1); }
         .subject-image { width:100%; height:130px; object-fit:cover; background:#222; display:block; }
         .subject-info { padding:10px 12px 13px; }
@@ -203,9 +206,10 @@
         .subject-subtitle { font-size:0.78rem; color:var(--text-dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 
         /* Edit/Delete/Drag buttons — hidden by default, shown on long-press */
-        .subject-actions { position:absolute; top:6px; right:6px; display:flex; gap:5px; opacity:0; visibility:hidden; pointer-events:none; transform:scale3d(0.85,0.85,1); transition:opacity 0.15s ease-out, transform 0.15s ease-out, visibility 0.15s; contain:layout style; }
-        .subject-card.long-pressed .subject-actions { visibility:visible; opacity:1; pointer-events:all; transform:scale3d(1,1,1) translate3d(0,0,0); }
-        .action-icon { width:42px; height:42px; border-radius:50%; background:var(--glass-bg); backdrop-filter:var(--glass-blur); -webkit-backdrop-filter:var(--glass-blur); border:1px solid var(--glass-border); box-shadow:var(--glass-shadow); color:var(--text-primary); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:0.85rem; transition:background 0.15s; }
+        .subject-actions { position:absolute; top:6px; right:6px; display:flex; gap:5px; visibility:hidden; pointer-events:none; transition:visibility 0.15s; contain:layout style; }
+        .subject-card.long-pressed .subject-actions { visibility:visible; pointer-events:all; }
+        .action-icon { width:42px; height:42px; border-radius:50%; background:var(--glass-bg); backdrop-filter:var(--glass-blur); -webkit-backdrop-filter:var(--glass-blur); border:1px solid var(--glass-border); box-shadow:var(--glass-shadow); color:var(--text-primary); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:0.85rem; opacity:0; transform:scale(0.85); transition:opacity 0.15s ease-out, transform 0.15s ease-out, background 0.15s; }
+        .subject-card.long-pressed .action-icon { opacity:1; transform:none; }
         @media (hover:hover) and (pointer:fine) {
             .action-icon:hover { background:rgba(79,195,247,0.75); }
             .action-icon.delete:hover { background:rgba(239,83,80,0.75); }
@@ -746,7 +750,7 @@
         #shareImportModal.hiding .subject-selector-sheet { animation:sheetSlideDown 0.22s cubic-bezier(0.4,0,1,1) both; }
 
         /* While screens slide: no live blur, and rows off screen are not drawn at all */
-        body.nav-moving * { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }
+        body.nav-moving *:not(.detail-overlay-btn) { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }
         .content-item-wrapper, .material-item { content-visibility:auto; contain-intrinsic-size:auto 66px; }
         .content-item-wrapper.drag-lift, .drag-active .content-item-wrapper { content-visibility:visible; }
 
@@ -857,6 +861,7 @@
         </div>
     </div>
     <div class="content">
+        <div id="launchSkeleton" aria-hidden="true"><div></div><div></div><div></div><div></div><div></div><div></div></div>
         <div class="subjects-grid" id="subjectsGrid"></div>
         <div class="empty-state" id="emptyState" style="display:none;"><i class="fas fa-book"></i><p>No subjects yet</p><p style="font-size:0.8rem;color:#444;">Tap + to add your first subject</p></div>
     </div>
@@ -1765,6 +1770,33 @@ function loadSubjects() {
     };
 }
 
+// ── Launch: placeholders until the first screenful is ready, then one cross-fade ──
+function _endLaunch() {
+    const skeleton = document.getElementById('launchSkeleton');
+    if (!skeleton || skeleton.dataset.leaving) return;
+    skeleton.dataset.leaving = '1';
+    const grid = _el('subjectsGrid');
+    grid.style.visibility = '';
+    if (!skeleton.offsetParent || !skeleton.animate) { skeleton.remove(); return; }
+    // lift the placeholders out of the page flow so the real grid takes their place
+    Object.assign(skeleton.style, { position: 'absolute', top: skeleton.offsetTop + 'px', left: skeleton.offsetLeft + 'px',
+        width: skeleton.offsetWidth + 'px', pointerEvents: 'none', animation: 'none' });
+    const timing = { duration: 280, easing: 'ease-out' };
+    grid.animate([{ opacity: 0 }, { opacity: 1 }], timing);
+    skeleton.animate([{ opacity: 1 }, { opacity: 0 }], Object.assign({ fill: 'forwards' }, timing)).onfinish = () => skeleton.remove();
+    setTimeout(() => skeleton.remove(), 600);
+}
+async function _revealLibrary(grid) {
+    const first = [...grid.querySelectorAll('.subject-image')].slice(0, 6);
+    const ready = (async () => {
+        while (first.some(img => !img.getAttribute('src'))) await new Promise(r => setTimeout(r, 30));
+        await Promise.all(first.map(img => img.decode().catch(() => {})));
+    })();
+    await Promise.race([ready, new Promise(r => setTimeout(r, 1500))]);
+    _endLaunch();
+}
+setTimeout(() => { if (document.getElementById('launchSkeleton')) _endLaunch(); }, 5000); // never left behind
+
 // ── Active stagger cancel handle ───────────────────────────────────────────────
 var _cancelActiveStagger = null;
 // ── Guards against overlapping renders when the search bar fires faster than
@@ -1781,6 +1813,7 @@ function displaySubjects(subjects, searchQuery) {
     const searchContainer = document.querySelector('#homeView .search-container');
     const isSearching = searchQuery !== undefined ? !!searchQuery : ((_el('searchBar') && _el('searchBar').value.length > 0));
 
+    if (!subjects.length) _endLaunch(); // nothing to wait for
     // Only hide search bar when there are truly no subjects at all (not during a search)
     if (!subjects.length && !isSearching && (_subjectsCache === null || _subjectsCache.length === 0)) {
         grid.style.display = 'none';
@@ -1943,6 +1976,13 @@ function displaySubjects(subjects, searchQuery) {
     const allCards = [...grid.querySelectorAll('.subject-card')];
     const newCards = allCards.filter(w => w._isNew);
     newCards.forEach(w => { w._isNew = false; });
+    if (document.getElementById('launchSkeleton')) {
+        // first screen: everything arrives together instead of card by card
+        newCards.forEach(w => { w.style.opacity = '1'; w.style.transform = ''; });
+        grid.style.visibility = 'hidden';
+        _revealLibrary(grid);
+        return;
+    }
     _cancelActiveStagger = _rafStagger(newCards, function(w) {
         w.style.opacity = '1'; w.style.transform = 'translateY(0)';
     }, 16);
@@ -1960,7 +2000,20 @@ function saveSubjectsOrder() {
 // Dragging full-size photos is what makes cards stutter and flash, so lists show
 // a small copy. The stored original is never changed.
 const _thumbCopies = new Map();          // key → { src, out }
-let _thumbQueue = Promise.resolve();     // one decode at a time
+const _thumbLanes = [Promise.resolve(), Promise.resolve(), Promise.resolve()]; // three at a time
+let _thumbLane = 0;
+// Decoding and encoding happen off the main thread, so scrolling and animation keep going
+async function _makeCopy(src, w, h) {
+    const full = await createImageBitmap(await (await fetch(src)).blob());
+    const k = Math.max(w / full.width, h / full.height);
+    if (k >= 1) { full.close(); return src; }
+    const c = document.createElement('canvas');
+    c.width = Math.round(full.width * k); c.height = Math.round(full.height * k);
+    c.getContext('2d').drawImage(full, 0, 0, c.width, c.height);
+    full.close();
+    const blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.85));
+    return blob ? URL.createObjectURL(blob) : src;
+}
 function _setDisplayImage(imgEl, key, src, w, h) {
     imgEl._wantedSrc = src;
     const sig = src.length + ':' + src.slice(-64);
@@ -1969,26 +2022,8 @@ function _setDisplayImage(imgEl, key, src, w, h) {
     if (!/^data:image\/(?!svg|gif)/i.test(src)) { imgEl.src = src; return; }
     // The copy lives in memory only; nothing extra is written to the database.
     const show = out => { _thumbCopies.set(key, { sig, out }); if (imgEl._wantedSrc === src) imgEl.src = out; };
-    const make = () => { _thumbQueue = _thumbQueue.then(() => new Promise(done => {
-        const full = new Image();
-        full.onload = () => {
-            let out = src;
-            try {
-                const k = Math.max(w / full.naturalWidth, h / full.naturalHeight);
-                if (k < 1) {
-                    const c = document.createElement('canvas');
-                    c.width = Math.round(full.naturalWidth * k); c.height = Math.round(full.naturalHeight * k);
-                    c.getContext('2d').drawImage(full, 0, 0, c.width, c.height);
-                    out = c.toDataURL('image/webp', 0.85);
-                }
-            } catch (e) {}
-            show(out);
-            done();
-        };
-        full.onerror = () => { imgEl.src = src; done(); };
-        full.src = src;
-    })); };
-    make();
+    const n = _thumbLane++ % _thumbLanes.length;
+    _thumbLanes[n] = _thumbLanes[n].then(() => _makeCopy(src, w, h)).then(show, () => { imgEl.src = src; }).catch(() => {});
 }
 function _setCardImage(imgEl, subject) {
     const full = subject.image || defaultImg();
