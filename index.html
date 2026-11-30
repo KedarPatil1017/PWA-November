@@ -50,7 +50,7 @@
                         typeof window.Android !== 'undefined' ||
                         typeof window.AppGyver !== 'undefined';
         if (isAndroid || isWebView) {
-            document.addEventListener('DOMContentLoaded', function(){
+            var fix = function(){
                 try {
                     var testEl = document.createElement('div');
                     testEl.style.cssText = 'position:fixed;top:env(safe-area-inset-top,0px);left:0;width:1px;height:1px;visibility:hidden;pointer-events:none;';
@@ -61,7 +61,9 @@
                 } catch(e) {
                     document.body.style.paddingTop = '24px';
                 }
-            });
+            };
+            window.smStatusBarFix = fix;
+            document.addEventListener('DOMContentLoaded', fix);
         }
     })();
     </script>
@@ -1279,6 +1281,51 @@
 </div>
 
 <script>
+// ── First picture: drawn before the rest of the app is read ───────────────────
+// Reads localStorage only; the library itself loads right afterwards as usual.
+(function () {
+    try {
+        if (window.smStatusBarFix) window.smStatusBarFix();
+        const title = localStorage.getItem('homePageTitle');
+        if (title) document.getElementById('homePageTitle').textContent = title;
+        const icon = localStorage.getItem('headerIconData');
+        if (icon) {
+            const img = document.getElementById('headerIconImg');
+            img.src = icon; img.style.display = 'block';
+            document.getElementById('headerIconDefault').style.display = 'none';
+        }
+        if (new URLSearchParams(location.search).get('tab') === 'materials') return;
+        const list = JSON.parse(localStorage.getItem('smHomeSnapshot') || 'null');
+        const box = document.getElementById('launchSkeleton');
+        if (!box || !Array.isArray(list) || !list.length) return;
+        const part = (tag, cls, text) => {
+            const el = document.createElement(tag);
+            el.className = cls;
+            if (text !== undefined) el.textContent = text;
+            return el;
+        };
+        const cards = document.createDocumentFragment();
+        list.forEach((s, i) => {
+            const card = part('div', 'snap-card'), img = part('img', 'subject-image'), info = part('div', 'subject-info');
+            card.dataset.id = Number(s.id);
+            img.alt = '';
+            if (i < 8) img.decoding = 'sync';        // the first screenful appears complete, in one go
+            if (s.img) img.src = s.img;
+            info.append(part('div', 'subject-title', s.t), part('div', 'subject-subtitle', s.s || s.t));
+            card.append(img, info);
+            cards.append(card);
+        });
+        box.replaceChildren(cards);
+        box.className = 'snapshot';
+        box.removeAttribute('aria-hidden');
+        // a tap before the library has loaded is remembered, not lost
+        box.addEventListener('click', e => { const c = e.target.closest('.snap-card'); if (c) window.smTapped = Number(c.dataset.id); });
+        window.smSnapshot = list;
+    } catch (e) { console.warn('Launch picture skipped', e); }
+})();
+</script>
+
+<script>
 // ── IndexedDB ──────────────────────────────────────────────────────────────────
 let db;
 const DB_NAME    = 'StudyManagerDB';
@@ -1667,7 +1714,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         loadHomeTitle();
         loadMaterialsTitle();
-        _paintSnapshot();
+        _useSnapshot();
         await openDB();
         loadSubjects();
         _preloadThumbs();
@@ -2118,7 +2165,7 @@ function _setCardImage(imgEl, subject) {
 // not involved: it is read exactly as before and always has the last word.
 const SNAPSHOT_KEY = 'smHomeSnapshot';
 const SNAPSHOT_LIMIT = 800000;           // characters, well inside the localStorage allowance
-let _snapshotTimer = null, _snapshotNo = 0, _tappedEarly = null;
+let _snapshotTimer = null, _snapshotNo = 0;
 function _scheduleSnapshot() {
     clearTimeout(_snapshotTimer);
     _snapshotTimer = setTimeout(() => _saveSnapshot().catch(() => {}), 500);
@@ -2144,30 +2191,29 @@ async function _saveSnapshot() {
         out.push({ id: s.id, t: s.title, s: s.subtitle || '', sig, img });
     }
     if (no !== _snapshotNo) return;
-    try { localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(out)); }
-    catch (e) { try { localStorage.removeItem(SNAPSHOT_KEY); } catch (e2) {} }
+    // if storage is nearly full: first screenful of covers only, then titles only
+    for (const covers of [out.length, 8, 0]) {
+        try {
+            localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(out.map((c, i) => i < covers ? c : Object.assign({}, c, { img: '' }))));
+            return;
+        } catch (e) {}
+    }
+    try { localStorage.removeItem(SNAPSHOT_KEY); } catch (e) {}
 }
-function _paintSnapshot() {
-    const box = document.getElementById('launchSkeleton');
-    try {
-        const list = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || 'null');
-        if (!box || !Array.isArray(list) || !list.length) return;
-        box.innerHTML = list.map(s => `<div class="snap-card" data-id="${Number(s.id)}"><img class="subject-image" alt=""><div class="subject-info"><div class="subject-title">${escHtml(s.t)}</div><div class="subject-subtitle">${escHtml(s.s || s.t)}</div></div></div>`).join('');
-        box.className = 'snapshot';
-        [...box.children].forEach((card, i) => {
-            const s = list[i];
-            card.firstElementChild.src = s.img || defaultImg();
-            if (s.img) _thumbCopies.set('subject' + s.id, { sig: s.sig, out: s.img, data: s.img });
-        });
-        box.removeAttribute('aria-hidden');
-        // a tap before the library has loaded is remembered, not lost
-        box.addEventListener('click', e => { const card = e.target.closest('.snap-card'); if (card) _tappedEarly = Number(card.dataset.id); });
-    } catch (e) { console.warn('Launch picture skipped', e); }
+// Hands the pictures already on screen to the real cards, so nothing is redone
+function _useSnapshot() {
+    const list = window.smSnapshot, box = document.getElementById('launchSkeleton');
+    if (!list || !box) return;
+    list.forEach((s, i) => {
+        if (s.img) _thumbCopies.set('subject' + s.id, { sig: s.sig, out: s.img, data: s.img });
+        else if (box.children[i]) box.children[i].firstElementChild.src = defaultImg();
+    });
+    window.smSnapshot = null;
 }
 function _openTappedEarly() {
-    if (_tappedEarly === null) return;
-    const s = (_subjectsCache || []).find(x => x.id === _tappedEarly);
-    _tappedEarly = null;
+    if (window.smTapped === undefined) return;
+    const s = (_subjectsCache || []).find(x => x.id === window.smTapped);
+    delete window.smTapped;
     if (s && currentView === 'home') openSubject(s.id, s.title);
 }
 
